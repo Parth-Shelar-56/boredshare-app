@@ -190,6 +190,14 @@ export default function App() {
       connection.on('close', () => {
         setStatus('waiting');
         setConn(null);
+        // Clear transfer states on connection drop
+        setReceivingFileMeta(null);
+        metaRef.current = null;
+        setProgress(0);
+        if (fileWriterRef.current) {
+          fileWriterRef.current.abort();
+          fileWriterRef.current = null;
+        }
         toast('Sender disconnected');
       });
     });
@@ -253,6 +261,9 @@ export default function App() {
       connection.on('close', () => {
         setConn(null);
         setStatus('disconnected');
+        // Clear transfer states on connection drop
+        cancelRef.current = true;
+        if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender loop
         toast('Receiver closed connection');
       });
     };
