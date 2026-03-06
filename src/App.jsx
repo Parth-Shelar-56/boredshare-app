@@ -38,11 +38,12 @@ export default function App() {
     };
   }, [peer]);
 
-  // Peer configuration optimized for Cross-Network (Mobile 5G/LTE to WiFi)
+  // Peer configuration optimized for Global Cross-Network (LTE/5G to WiFi)
   const peerConfig = {
     host: '0.peerjs.com',
     port: 443,
     secure: true,
+    pingInterval: 3000, // Very aggressive heartbeat to keep Mobile 5G connections alive
     config: {
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
@@ -50,6 +51,7 @@ export default function App() {
         { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:stun3.l.google.com:19302' },
         { urls: 'stun:stun4.l.google.com:19302' },
+        // Expanded TURN servers for tricky Symmetric NATs on 5G/LTE
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -67,9 +69,7 @@ export default function App() {
         }
       ],
       iceCandidatePoolSize: 10,
-      sdpSemantics: 'unified-plan'
-    },
-    debug: 1
+    }
   };
 
   // --------------- RECEIVER FLOW ---------------
@@ -235,8 +235,8 @@ export default function App() {
         setStatus('disconnected');
       });
     } else if (!peer.open) {
-      // Wait for it to open
-      peer.once('open', () => startConnection(peer));
+      toast('Waking up signal... please try again in 2 seconds');
+      peer.reconnect();
     } else {
       startConnection(peer);
     }
@@ -352,6 +352,12 @@ export default function App() {
 
       {view === 'home' && (
         <div className="card">
+          <div className="text-center mb-4">
+            <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
+              <div className={`blob ${peer?.open ? 'green' : 'pink'}`}></div>
+              {peer?.open ? 'SIGNAL ONLINE' : 'WAKING UP SIGNAL...'}
+            </div>
+          </div>
           <div className="grid-2">
             <button className="btn btn-primary" onClick={handleSendFlow}>
               <UploadCloud size={24} />
