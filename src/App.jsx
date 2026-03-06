@@ -45,13 +45,11 @@ export default function App() {
     secure: true,
     config: {
       iceServers: [
-        // Standard STUN servers
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:stun3.l.google.com:19302' },
         { urls: 'stun:stun4.l.google.com:19302' },
-        // Public STUN/TURN servers (Essential for mobile Symmetric NAT traversal)
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -68,8 +66,10 @@ export default function App() {
           credential: 'openrelayproject'
         }
       ],
-      iceCandidatePoolSize: 10
-    }
+      iceCandidatePoolSize: 10,
+      sdpSemantics: 'unified-plan'
+    },
+    debug: 1
   };
 
   // --------------- RECEIVER FLOW ---------------
@@ -186,32 +186,60 @@ export default function App() {
     e.preventDefault();
     if (!code || code.length !== 6) return toast.error('Enter a valid 6-digit code');
 
-    // Ensure peer is initialized
-    const activePeer = peer || new Peer(peerConfig);
-    if (!peer) setPeer(activePeer);
-
     setStatus('connecting');
-    const connection = activePeer.connect(`boredshare-${code.toUpperCase()}`, {
-      reliable: true,
-      serialization: 'binary' // explicit serialization for files to avoid format destruction
-    });
 
-    connection.on('open', () => {
-      setConn(connection);
-      setStatus('connected');
-      toast.success('Connected to receiver!');
-    });
+    // Create a helper to initiate the connection
+    const startConnection = (p) => {
+      const targetId = `boredshare-${code.toUpperCase()}`;
+      console.log('Attempting to connect to:', targetId);
 
-    connection.on('error', err => {
-      toast.error('Connection failed');
-      setStatus('disconnected');
-    });
+      const connection = p.connect(targetId, {
+        reliable: true,
+        serialization: 'binary'
+      });
 
-    connection.on('close', () => {
-      setConn(null);
-      setStatus('disconnected');
-      toast('Receiver closed connection');
-    });
+      connection.on('open', () => {
+        setConn(connection);
+        setStatus('connected');
+        toast.success('Connected to receiver!');
+      });
+
+      const handleFail = (err) => {
+        console.error('Connection failed:', err);
+        toast.error('Connection failed. Retrying...');
+        setStatus('disconnected');
+      };
+
+      connection.on('error', handleFail);
+
+      // PeerJS sometimes doesn't fire error on connection timeout
+      setTimeout(() => {
+        if (status === 'connecting') {
+          handleFail('Timeout');
+        }
+      }, 15000);
+
+      connection.on('close', () => {
+        setConn(null);
+        setStatus('disconnected');
+        toast('Receiver closed connection');
+      });
+    };
+
+    if (!peer || peer.destroyed) {
+      const newPeer = new Peer(peerConfig);
+      setPeer(newPeer);
+      newPeer.on('open', () => startConnection(newPeer));
+      newPeer.on('error', (err) => {
+        toast.error('Local Peer Error: ' + err.type);
+        setStatus('disconnected');
+      });
+    } else if (!peer.open) {
+      // Wait for it to open
+      peer.once('open', () => startConnection(peer));
+    } else {
+      startConnection(peer);
+    }
   };
 
   const handleFileSelect = (e) => {
