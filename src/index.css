@@ -280,6 +280,41 @@ body::after {
   }
 }
 
+.tip-box {
+  background-color: var(--light-cyan);
+  border: 2px solid var(--black);
+  border-radius: var(--radius-md);
+  padding: 1rem;
+  margin: 1.5rem 0;
+  text-align: left;
+  box-shadow: 2px 2px 0 var(--black);
+  cursor: default;
+}
+
+.tip-title {
+  font-weight: 800;
+  text-transform: uppercase;
+  font-size: 0.9rem;
+}
+
+.tip-text {
+  font-size: 0.85rem;
+  font-weight: 500;
+  margin-top: 5px;
+  line-height: 1.4;
+}
+
+.tip-list {
+  font-size: 0.8rem;
+  font-weight: 600;
+  margin-top: 0.5rem;
+  padding-left: 1.2rem;
+}
+
+.tip-list li {
+  margin-bottom: 4px;
+}
+
 /* Utilities */
 .grid-2 {
   display: grid;
@@ -340,6 +375,35 @@ body::after {
 
 .blob.pink {
   background-color: var(--accent-pink);
+}
+
+/* Tip Box */
+.tip-box {
+  background-color: var(--accent-yellow);
+  border: 2px solid var(--black);
+  border-radius: var(--radius-md);
+  padding: 1rem;
+  margin: 1.5rem 0;
+  text-align: left;
+  font-size: 0.9rem;
+  box-shadow: 4px 4px 0px var(--black);
+}
+
+.tip-box h4 {
+  margin-bottom: 0.5rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  text-transform: uppercase;
+  font-weight: 800;
+}
+
+.tip-box ul {
+  padding-left: 1.2rem;
+}
+
+.tip-box li {
+  margin-bottom: 0.3rem;
 }
 
 /* Mobile Responsiveness */
