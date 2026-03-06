@@ -31,6 +31,14 @@ export default function App() {
   const fileWriterRef = useRef(null);
 
   useEffect(() => {
+    // Shared Peer setup for Home page
+    if (view === 'home' && !peer) {
+      const newPeer = new Peer(peerConfig);
+      setPeer(newPeer);
+    }
+  }, [view]);
+
+  useEffect(() => {
     return () => {
       if (peer) {
         peer.destroy();
@@ -43,7 +51,7 @@ export default function App() {
     host: '0.peerjs.com',
     port: 443,
     secure: true,
-    pingInterval: 3000, // Very aggressive heartbeat to keep Mobile 5G connections alive
+    pingInterval: 3000,
     config: {
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
@@ -51,7 +59,6 @@ export default function App() {
         { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:stun3.l.google.com:19302' },
         { urls: 'stun:stun4.l.google.com:19302' },
-        // Expanded TURN servers for tricky Symmetric NATs on 5G/LTE
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -79,6 +86,9 @@ export default function App() {
     setView('receive');
     setStatus('connecting');
 
+    // Destroy existing home peer and create dedicated receiver peer
+    if (peer) peer.destroy();
+
     const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
 
     newPeer.on('open', (id) => {
@@ -89,6 +99,7 @@ export default function App() {
     newPeer.on('error', (err) => {
       console.error(err);
       toast.error('Connection error: ' + err.type);
+      setStatus('disconnected');
     });
 
     newPeer.on('connection', (connection) => {
@@ -110,7 +121,6 @@ export default function App() {
           toast.success(`Receiving ${data.filename}...`);
 
           try {
-            // Initiate StreamSaver file download stream
             const fileStream = streamSaver.createWriteStream(data.filename, {
               size: data.size
             });
@@ -122,7 +132,6 @@ export default function App() {
         } else if (data.type === 'file_chunk') {
           if (fileWriterRef.current) {
             try {
-              // Always write binary array buffers explicitly as Uint8Array
               const u8 = new Uint8Array(data.data);
               await fileWriterRef.current.write(u8);
             } catch (e) {
@@ -146,7 +155,6 @@ export default function App() {
           toast.success(`${metaRef.current?.name} received!`);
           setReceivingFileMeta(null);
           metaRef.current = null;
-          // Keep progress at 100 for a moment then reset
           setTimeout(() => setProgress(0), 500);
         }
       });
@@ -161,25 +169,11 @@ export default function App() {
     setPeer(newPeer);
   };
 
-
-
   // --------------- SENDER FLOW ---------------
   const handleSendFlow = () => {
-    if (view !== 'send') setView('send');
+    setView('send');
     setStatus('disconnected');
-
-    const newPeer = new Peer(peerConfig);
-
-    newPeer.on('open', (id) => {
-      console.log('Sender ID: ' + id);
-    });
-
-    newPeer.on('error', (err) => {
-      toast.error('Error: ' + err.type);
-      setStatus('disconnected');
-    });
-
-    setPeer(newPeer);
+    // We already have a peer from Home or will create one in connectToReceiver
   };
 
   const connectToReceiver = (e) => {
@@ -188,7 +182,6 @@ export default function App() {
 
     setStatus('connecting');
 
-    // Create a helper to initiate the connection
     const startConnection = (p) => {
       const targetId = `boredshare-${code.toUpperCase()}`;
       console.log('Attempting to connect to:', targetId);
@@ -212,7 +205,6 @@ export default function App() {
 
       connection.on('error', handleFail);
 
-      // PeerJS sometimes doesn't fire error on connection timeout
       setTimeout(() => {
         if (status === 'connecting') {
           handleFail('Timeout');
@@ -227,7 +219,8 @@ export default function App() {
     };
 
     if (!peer || peer.destroyed) {
-      const newPeer = new Peer(peerConfig);
+      const senderId = `bs-sender-${Math.random().toString(36).substr(2, 9)}`;
+      const newPeer = new Peer(senderId, peerConfig);
       setPeer(newPeer);
       newPeer.on('open', () => startConnection(newPeer));
       newPeer.on('error', (err) => {
@@ -235,8 +228,8 @@ export default function App() {
         setStatus('disconnected');
       });
     } else if (!peer.open) {
-      toast('Waking up signal... please try again in 2 seconds');
       peer.reconnect();
+      peer.once('open', () => startConnection(peer));
     } else {
       startConnection(peer);
     }
@@ -335,15 +328,7 @@ export default function App() {
 
   return (
     <div className="container">
-      <Toaster position="top-center" toastOptions={{
-        style: {
-          border: '2px solid #111',
-          boxShadow: '4px 4px 0px #111',
-          borderRadius: '8px',
-          fontFamily: 'Outfit, sans-serif',
-          fontWeight: 600
-        }
-      }} />
+      <Toaster position="top-center" />
 
       <header className="header">
         <h1 className="title">BoredShare</h1><br />
@@ -367,9 +352,6 @@ export default function App() {
               <DownloadCloud size={24} />
               Receive Files
             </button>
-          </div>
-          <div className="text-center mt-4">
-            <p style={{ fontWeight: 600 }}>Sharing files offline using pure WebRTC</p>
           </div>
         </div>
       )}
@@ -406,8 +388,6 @@ export default function App() {
                 {code || '......'}
               </div>
             </div>
-
-
 
             {receivingFileMeta && (
               <div className="mt-4" style={{ textAlign: 'left', border: '2px solid #111', padding: '1rem', borderRadius: '8px', backgroundColor: '#fff' }}>
