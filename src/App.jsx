@@ -38,17 +38,37 @@ export default function App() {
     };
   }, [peer]);
 
-  // Peer configuration optimized for Mobile/NAT traversal
+  // Peer configuration optimized for Cross-Network (Mobile 5G/LTE to WiFi)
   const peerConfig = {
     host: '0.peerjs.com',
     port: 443,
     secure: true,
     config: {
       iceServers: [
+        // Standard STUN servers
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:global.stun.twilio.com:3478' }
-      ]
+        { urls: 'stun:stun2.l.google.com:19302' },
+        { urls: 'stun:stun3.l.google.com:19302' },
+        { urls: 'stun:stun4.l.google.com:19302' },
+        // Public STUN/TURN servers (Essential for mobile Symmetric NAT traversal)
+        {
+          urls: 'turn:openrelay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        }
+      ],
+      iceCandidatePoolSize: 10
     }
   };
 
