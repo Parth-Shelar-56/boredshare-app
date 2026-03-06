@@ -25,6 +25,7 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
   const [sending, setSending] = useState(false);
+  const cancelRef = useRef(false);
 
   // Refs for reliable closure access in data channel events
   const metaRef = useRef(null);
@@ -174,6 +175,15 @@ export default function App() {
           metaRef.current = null;
           connection.send({ type: 'file_end_ack' });
           setTimeout(() => setProgress(0), 500);
+        } else if (data.type === 'cancel') {
+          if (fileWriterRef.current) {
+            fileWriterRef.current.abort();
+            fileWriterRef.current = null;
+          }
+          setReceivingFileMeta(null);
+          metaRef.current = null;
+          setProgress(0);
+          toast.error('Transfer cancelled by sender');
         }
       });
 
@@ -219,6 +229,9 @@ export default function App() {
             if (ackPromiseRef.current) {
               ackPromiseRef.current();
             }
+          } else if (data.type === 'cancel') {
+            cancelRef.current = true;
+            if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender to see cancelRef
           }
         });
       });
@@ -282,10 +295,13 @@ export default function App() {
 
     // Wait for receiver to setup stream
     await waitForAck();
+    if (cancelRef.current) throw new Error('CANCELLED');
 
     setProgress(0);
 
     for (let currentChunk = 0; currentChunk < totalChunks; currentChunk++) {
+      if (cancelRef.current) throw new Error('CANCELLED');
+
       const start = currentChunk * CHUNK_SIZE;
       const end = Math.min(start + CHUNK_SIZE, file.size);
       const slice = file.slice(start, end);
@@ -306,10 +322,12 @@ export default function App() {
 
       // CRITICAL: Wait for WRITTEN acknowledgement
       await waitForAck();
+      if (cancelRef.current) throw new Error('CANCELLED');
 
       setProgress(Math.floor(((currentChunk + 1) / totalChunks) * 100));
     }
 
+    if (cancelRef.current) throw new Error('CANCELLED');
     conn.send({ type: 'file_end' });
     // Wait for receiver to close stream properly
     await waitForAck();
@@ -330,12 +348,33 @@ export default function App() {
       toast.success('All files sent successfully!');
     } catch (err) {
       console.error('Send error:', err);
-      toast.error('File transfer interrupted');
+      if (err.message === 'CANCELLED') {
+        toast.error('Transfer cancelled');
+      } else {
+        toast.error('File transfer interrupted');
+      }
     } finally {
       setSending(false);
       setProgress(0);
       setFiles([]);
+      cancelRef.current = false;
     }
+  };
+
+  const cancelTransfer = () => {
+    cancelRef.current = true;
+    if (conn) {
+      conn.send({ type: 'cancel' });
+    }
+    setSending(false);
+    setProgress(0);
+    setReceivingFileMeta(null);
+    metaRef.current = null;
+    if (fileWriterRef.current) {
+      fileWriterRef.current.abort();
+      fileWriterRef.current = null;
+    }
+    toast('Transfer stopped');
   };
 
   const goBack = () => {
@@ -428,10 +467,13 @@ export default function App() {
               <div className="mt-4" style={{ textAlign: 'left', border: '2px solid #111', padding: '1rem', borderRadius: '8px', backgroundColor: '#fff' }}>
                 <p><strong>Incoming:</strong> {receivingFileMeta.name}</p>
                 <p><strong>Size:</strong> {(receivingFileMeta.size / 1024 / 1024).toFixed(2)} MB</p>
-                <div className="progress-container">
+                <div className="progress-container mb-4">
                   <div className="progress-bar" style={{ width: `${progress}%` }}></div>
                   <span className="progress-text">{progress}%</span>
                 </div>
+                <button className="btn btn-neutral" onClick={cancelTransfer} style={{ width: '100%', borderColor: '#ff4b91', color: '#ff4b91' }}>
+                  Stop Transfer
+                </button>
               </div>
             )}
           </div>
@@ -505,10 +547,16 @@ export default function App() {
                 </div>
               )}
 
-              <button className="btn btn-primary" onClick={sendFiles} disabled={files.length === 0 || sending}>
+              <button className="btn btn-primary mb-2" onClick={sendFiles} disabled={files.length === 0 || sending}>
                 {sending ? <Loader className="spin" size={24} /> : <UploadCloud size={24} />}
                 {sending ? 'Sending...' : `Send ${files.length} File${files.length > 1 ? 's' : ''}`}
               </button>
+
+              {sending && (
+                <button className="btn btn-neutral" onClick={cancelTransfer} style={{ width: '100%', borderColor: '#ff4b91', color: '#ff4b91' }}>
+                  Stop Transfer
+                </button>
+              )}
             </div>
           )}
         </div>
