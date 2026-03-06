@@ -24,6 +24,7 @@ export default function App() {
   const [files, setFiles] = useState([]);
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
+  const [sending, setSending] = useState(false);
 
   // Refs for reliable closure access in data channel events
   const metaRef = useRef(null);
@@ -122,10 +123,11 @@ export default function App() {
             }
             fileWriterRef.current = null;
           }
-          toast.success('File successfully downloaded!');
+          toast.success(`${metaRef.current?.name} received!`);
           setReceivingFileMeta(null);
           metaRef.current = null;
-          setTimeout(() => setProgress(0), 1000);
+          // Keep progress at 100 for a moment then reset
+          setTimeout(() => setProgress(0), 500);
         }
       });
 
@@ -199,59 +201,76 @@ export default function App() {
     }
   };
 
-  const sendFile = async () => {
+  const sendSingleFile = (file) => {
+    return new Promise((resolve, reject) => {
+      const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+      conn.send({
+        type: 'metadata',
+        filename: file.name,
+        filetype: file.type || 'application/octet-stream',
+        size: file.size,
+        chunks: totalChunks
+      });
+
+      let currentChunk = 0;
+      setProgress(0);
+
+      const reader = new FileReader();
+
+      const readNextChunk = () => {
+        const start = currentChunk * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, file.size);
+        const slice = file.slice(start, end);
+        reader.readAsArrayBuffer(slice);
+      };
+
+      reader.onload = (e) => {
+        conn.send({
+          type: 'file_chunk',
+          index: currentChunk,
+          data: e.target.result
+        });
+        currentChunk++;
+
+        setProgress(Math.floor((currentChunk / totalChunks) * 100));
+
+        if (currentChunk < totalChunks) {
+          setTimeout(readNextChunk, 0);
+        } else {
+          conn.send({ type: 'file_end' });
+          resolve();
+        }
+      };
+
+      reader.onerror = (e) => {
+        reject(new Error("Error reading file"));
+      }
+
+      readNextChunk();
+    });
+  };
+
+  const sendFiles = async () => {
     if (!conn) return toast.error('No connection');
     if (files.length === 0) return toast.error('No files selected');
 
-    const file = files[0];
-    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-
-    conn.send({
-      type: 'metadata',
-      filename: file.name,
-      filetype: file.type || 'application/octet-stream', // preserve explicitly
-      size: file.size,
-      chunks: totalChunks
-    });
-
-    let currentChunk = 0;
-    setProgress(0);
-
-    const reader = new FileReader();
-
-    // Async read & send chunks
-    const readNextChunk = () => {
-      const start = currentChunk * CHUNK_SIZE;
-      const end = Math.min(start + CHUNK_SIZE, file.size);
-      const slice = file.slice(start, end);
-      reader.readAsArrayBuffer(slice);
-    };
-
-    reader.onload = (e) => {
-      conn.send({
-        type: 'file_chunk',
-        index: currentChunk,
-        data: e.target.result
-      });
-      currentChunk++;
-
-      setProgress(Math.floor((currentChunk / totalChunks) * 100));
-
-      if (currentChunk < totalChunks) {
-        // throttle sending very slightly to avoid backpressure overloading WebRTC
-        setTimeout(readNextChunk, 0);
-      } else {
-        conn.send({ type: 'file_end' });
-        toast.success('File sent successfully!');
-        setTimeout(() => setProgress(0), 1000);
+    setSending(true);
+    try {
+      for (const file of files) {
+        toast(`Sending ${file.name}...`);
+        await sendSingleFile(file);
+        toast.success(`${file.name} sent!`);
       }
-    };
-
-    reader.onerror = (e) => {
-      toast.error("Error reading file");
+      toast.success('All files sent successfully!');
+    } catch (err) {
+      console.error(err);
+      toast.error(err.message || 'Error sending files');
+    } finally {
+      setSending(false);
+      setProgress(0);
+      setFiles([]);
     }
-
-    readNextChunk();
   };
 
   const goBack = () => {
@@ -263,6 +282,7 @@ export default function App() {
     setProgress(0);
     setView('home');
     setStatus('disconnected');
+    setSending(false);
   };
 
   return (
@@ -351,7 +371,7 @@ export default function App() {
 
       {view === 'send' && (
         <div className="card">
-          <button className="btn btn-neutral mb-4" onClick={goBack} style={{ width: 'auto' }}>
+          <button className="btn btn-neutral mb-4" onClick={goBack} style={{ width: 'auto' }} disabled={sending}>
             <ArrowLeft size={20} /> Back
           </button>
 
@@ -385,23 +405,27 @@ export default function App() {
             </form>
           ) : (
             <div>
-              <div className="file-drop" onClick={() => document.getElementById('file-upload').click()}>
+              <div className="file-drop" onClick={() => !sending && document.getElementById('file-upload').click()} style={{ opacity: sending ? 0.6 : 1, cursor: sending ? 'not-allowed' : 'pointer' }}>
                 <FileUp size={48} style={{ margin: '0 auto', marginBottom: '1rem' }} />
-                <h3 style={{ fontWeight: 800, fontSize: '1.2rem' }}>Click to select file</h3>
+                <h3 style={{ fontWeight: 800, fontSize: '1.2rem' }}>{sending ? 'Sending files...' : 'Click to select multiple files'}</h3>
                 <input
                   id="file-upload"
                   type="file"
+                  multiple
                   style={{ display: 'none' }}
                   onChange={handleFileSelect}
+                  disabled={sending}
                 />
               </div>
 
               {files.length > 0 && (
-                <div className="file-list mb-4">
-                  <div className="file-item">
-                    <span className="file-name">{files[0].name}</span>
-                    <span style={{ fontWeight: 800 }}>{(files[0].size / 1024 / 1024).toFixed(2)} MB</span>
-                  </div>
+                <div className="file-list mb-4" style={{ maxHeight: '200px', overflowY: 'auto', border: '2px solid #111', borderRadius: '8px', padding: '0.5rem' }}>
+                  {files.map((file, idx) => (
+                    <div className="file-item" key={idx} style={{ marginBottom: '0.5rem' }}>
+                      <span className="file-name" title={file.name}>{file.name}</span>
+                      <span style={{ fontWeight: 800 }}>{(file.size / 1024 / 1024).toFixed(2)} MB</span>
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -412,9 +436,9 @@ export default function App() {
                 </div>
               )}
 
-              <button className="btn btn-primary" onClick={sendFile} disabled={files.length === 0 || progress > 0}>
-                <UploadCloud size={24} />
-                {progress > 0 ? 'Sending...' : 'Send File'}
+              <button className="btn btn-primary" onClick={sendFiles} disabled={files.length === 0 || sending}>
+                {sending ? <Loader className="spin" size={24} /> : <UploadCloud size={24} />}
+                {sending ? 'Sending...' : `Send ${files.length} File${files.length > 1 ? 's' : ''}`}
               </button>
             </div>
           )}
