@@ -25,7 +25,6 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
   const [sending, setSending] = useState(false);
-  const [forceRelay, setForceRelay] = useState(false); // Force TURN for impossible NATs
 
   // Refs for reliable closure access in data channel events
   const metaRef = useRef(null);
@@ -62,11 +61,7 @@ export default function App() {
         }
       ],
       iceCandidatePoolSize: 10,
-      sdpSemantics: 'unified-plan',
-      bundlePolicy: 'max-compat',
-      iceTransportPolicy: forceRelay ? 'relay' : 'all' // FORCE RELAY if enabled
-    },
-    debug: 1
+    }
   };
 
   useEffect(() => {
@@ -213,34 +208,7 @@ export default function App() {
         serialization: 'binary'
       });
 
-      const handleFail = (err) => {
-        console.error('Bridge failed:', err);
-        // If it failed without relay, suggest turning it on
-        if (!forceRelay) {
-          toast.error('Direct connection failed. Auto-enabling Relay Mode...');
-          setForceRelay(true);
-        } else {
-          toast.error('Relay bridge is also stuck. Please restart both devices.');
-        }
-
-        if (connection) connection.close();
-        if (p) p.destroy();
-        setPeer(null);
-        setConn(null);
-        setStatus('disconnected');
-        setTimeout(() => initPeer(), 500);
-      };
-
-      connection.on('error', handleFail);
-
-      const timeoutId = setTimeout(() => {
-        if (!connection.open) {
-          handleFail('Ghost Connection Timeout');
-        }
-      }, 15000);
-
       connection.on('open', () => {
-        clearTimeout(timeoutId);
         setConn(connection);
         setStatus('connected');
         toast.success('Connected to receiver!');
@@ -248,10 +216,26 @@ export default function App() {
         // Setup ACK listener
         connection.on('data', (data) => {
           if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
-            if (ackPromiseRef.current) ackPromiseRef.current();
+            if (ackPromiseRef.current) {
+              ackPromiseRef.current();
+            }
           }
         });
       });
+
+      const handleFail = (err) => {
+        console.error('Connection failed:', err);
+        toast.error('Failed to bridge connection. Try again.');
+        setStatus('disconnected');
+      };
+
+      connection.on('error', handleFail);
+
+      setTimeout(() => {
+        if (status === 'connecting') {
+          handleFail('Timeout');
+        }
+      }, 20000);
 
       connection.on('close', () => {
         setConn(null);
@@ -482,19 +466,6 @@ export default function App() {
                   onChange={(e) => setCode(e.target.value.toUpperCase())}
                   autoComplete="off"
                 />
-              </div>
-
-              <div style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', opacity: 0.8 }}>
-                <input
-                  type="checkbox"
-                  id="relay-toggle"
-                  checked={forceRelay}
-                  onChange={(e) => setForceRelay(e.target.checked)}
-                  style={{ width: '18px', height: '18px' }}
-                />
-                <label htmlFor="relay-toggle" style={{ fontWeight: 600, fontSize: '0.85rem' }}>
-                  Mobile Data Mode (Force Relay)
-                </label>
               </div>
               <button type="submit" className="btn btn-secondary" disabled={status === 'connecting' || code.length !== 6}>
                 {status === 'connecting' ? <Loader className="spin" size={24} /> : <Hash size={24} />}
