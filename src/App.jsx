@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Peer } from 'peerjs';
 import { Toaster, toast } from 'react-hot-toast';
-import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, Zap, WifiOff } from 'lucide-react';
+import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader } from 'lucide-react';
 import streamSaver from 'streamsaver';
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB
@@ -265,18 +265,6 @@ export default function App() {
     setStatus('disconnected');
   };
 
-  const OfflineGuide = () => (
-    <div className="tip-box">
-      <h4><Zap size={18} /> AirDrop Speed (0 Data)</h4>
-      <p>To share <strong>unlimited GBs</strong> without using any internet data:</p>
-      <ul style={{ marginTop: '0.5rem' }}>
-        <li>Turn on <strong>Mobile Hotspot</strong> on one device.</li>
-        <li>Connect the other device to that Hotspot.</li>
-        <li>Enter the code and share! ⚡</li>
-      </ul>
-    </div>
-  );
-
   return (
     <div className="container">
       <Toaster position="top-center" toastOptions={{
@@ -306,9 +294,6 @@ export default function App() {
               Receive Files
             </button>
           </div>
-
-          <OfflineGuide />
-
           <div className="text-center mt-4">
             <p style={{ fontWeight: 600 }}>Sharing files offline using pure WebRTC</p>
           </div>
