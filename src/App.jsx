@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Peer } from 'peerjs';
 import { Toaster, toast } from 'react-hot-toast';
-import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader } from 'lucide-react';
+import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw } from 'lucide-react';
 import streamSaver from 'streamsaver';
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB
@@ -20,7 +20,7 @@ export default function App() {
   const [code, setCode] = useState('');
   const [peer, setPeer] = useState(null);
   const [conn, setConn] = useState(null);
-  const [status, setStatus] = useState('disconnected'); // disconnected | connecting | connected
+  const [status, setStatus] = useState('disconnected'); // disconnected | connecting | waiting | connected
   const [files, setFiles] = useState([]);
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
@@ -29,22 +29,7 @@ export default function App() {
   // Refs for reliable closure access in data channel events
   const metaRef = useRef(null);
   const fileWriterRef = useRef(null);
-
-  useEffect(() => {
-    // Shared Peer setup for Home page
-    if (view === 'home' && !peer) {
-      const newPeer = new Peer(peerConfig);
-      setPeer(newPeer);
-    }
-  }, [view]);
-
-  useEffect(() => {
-    return () => {
-      if (peer) {
-        peer.destroy();
-      }
-    };
-  }, [peer]);
+  const ackPromiseRef = useRef(null);
 
   // Peer configuration optimized for Global Cross-Network (LTE/5G to WiFi)
   const peerConfig = {
@@ -79,6 +64,32 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (view === 'home' && !peer) {
+      initPeer();
+    }
+  }, [view]);
+
+  const initPeer = () => {
+    if (peer) peer.destroy();
+
+    const newPeer = new Peer(peerConfig);
+
+    newPeer.on('disconnected', () => {
+      console.log('Peer disconnected from server, reconnecting...');
+      newPeer.reconnect();
+    });
+
+    setPeer(newPeer);
+    return newPeer;
+  };
+
+  useEffect(() => {
+    return () => {
+      if (peer) peer.destroy();
+    };
+  }, [peer]);
+
   // --------------- RECEIVER FLOW ---------------
   const handleReceiveFlow = () => {
     const newCode = generateCode();
@@ -86,20 +97,23 @@ export default function App() {
     setView('receive');
     setStatus('connecting');
 
-    // Destroy existing home peer and create dedicated receiver peer
     if (peer) peer.destroy();
 
     const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
 
     newPeer.on('open', (id) => {
-      console.log('My peer ID is: ' + id);
+      console.log('Receiver Peer ID: ' + id);
       setStatus('waiting');
     });
 
     newPeer.on('error', (err) => {
-      console.error(err);
-      toast.error('Connection error: ' + err.type);
-      setStatus('disconnected');
+      console.error('Receiver Error:', err);
+      if (err.type === 'unavailable-id') {
+        toast.error('Code already in use, please try again.');
+        goBack();
+      } else {
+        toast.error('Receiver Error: ' + err.type);
+      }
     });
 
     newPeer.on('connection', (connection) => {
@@ -118,13 +132,14 @@ export default function App() {
           metaRef.current = meta;
           setReceivingFileMeta(meta);
           setProgress(0);
-          toast.success(`Receiving ${data.filename}...`);
 
           try {
             const fileStream = streamSaver.createWriteStream(data.filename, {
               size: data.size
             });
             fileWriterRef.current = fileStream.getWriter();
+            // Send ACK for metadata
+            connection.send({ type: 'meta_ack' });
           } catch (e) {
             console.error("StreamSaver error:", e);
             toast.error("Failed to start stream");
@@ -134,6 +149,8 @@ export default function App() {
             try {
               const u8 = new Uint8Array(data.data);
               await fileWriterRef.current.write(u8);
+              // CRITICAL: Send ACK after writing
+              connection.send({ type: 'chunk_ack', index: data.index });
             } catch (e) {
               console.error("Write error:", e);
             }
@@ -155,6 +172,7 @@ export default function App() {
           toast.success(`${metaRef.current?.name} received!`);
           setReceivingFileMeta(null);
           metaRef.current = null;
+          connection.send({ type: 'file_end_ack' });
           setTimeout(() => setProgress(0), 500);
         }
       });
@@ -173,18 +191,17 @@ export default function App() {
   const handleSendFlow = () => {
     setView('send');
     setStatus('disconnected');
-    // We already have a peer from Home or will create one in connectToReceiver
   };
 
   const connectToReceiver = (e) => {
-    e.preventDefault();
+    if (e) e.preventDefault();
     if (!code || code.length !== 6) return toast.error('Enter a valid 6-digit code');
 
     setStatus('connecting');
 
     const startConnection = (p) => {
       const targetId = `boredshare-${code.toUpperCase()}`;
-      console.log('Attempting to connect to:', targetId);
+      console.log('Connecting to:', targetId);
 
       const connection = p.connect(targetId, {
         reliable: true,
@@ -195,11 +212,20 @@ export default function App() {
         setConn(connection);
         setStatus('connected');
         toast.success('Connected to receiver!');
+
+        // Setup ACK listener
+        connection.on('data', (data) => {
+          if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
+            if (ackPromiseRef.current) {
+              ackPromiseRef.current();
+            }
+          }
+        });
       });
 
       const handleFail = (err) => {
         console.error('Connection failed:', err);
-        toast.error('Connection failed. Retrying...');
+        toast.error('Failed to bridge connection. Try again.');
         setStatus('disconnected');
       };
 
@@ -209,7 +235,7 @@ export default function App() {
         if (status === 'connecting') {
           handleFail('Timeout');
         }
-      }, 15000);
+      }, 20000);
 
       connection.on('close', () => {
         setConn(null);
@@ -219,14 +245,8 @@ export default function App() {
     };
 
     if (!peer || peer.destroyed) {
-      const senderId = `bs-sender-${Math.random().toString(36).substr(2, 9)}`;
-      const newPeer = new Peer(senderId, peerConfig);
-      setPeer(newPeer);
-      newPeer.on('open', () => startConnection(newPeer));
-      newPeer.on('error', (err) => {
-        toast.error('Local Peer Error: ' + err.type);
-        setStatus('disconnected');
-      });
+      const p = initPeer();
+      p.on('open', () => startConnection(p));
     } else if (!peer.open) {
       peer.reconnect();
       peer.once('open', () => startConnection(peer));
@@ -242,54 +262,58 @@ export default function App() {
     }
   };
 
-  const sendSingleFile = (file) => {
-    return new Promise((resolve, reject) => {
-      const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+  const waitForAck = () => {
+    return new Promise((resolve) => {
+      ackPromiseRef.current = resolve;
+    });
+  };
 
-      conn.send({
-        type: 'metadata',
-        filename: file.name,
-        filetype: file.type || 'application/octet-stream',
-        size: file.size,
-        chunks: totalChunks
+  const sendSingleFile = async (file) => {
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+    // Send metadata
+    conn.send({
+      type: 'metadata',
+      filename: file.name,
+      filetype: file.type || 'application/octet-stream',
+      size: file.size,
+      chunks: totalChunks
+    });
+
+    // Wait for receiver to setup stream
+    await waitForAck();
+
+    setProgress(0);
+
+    for (let currentChunk = 0; currentChunk < totalChunks; currentChunk++) {
+      const start = currentChunk * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const slice = file.slice(start, end);
+
+      // Read data
+      const arrayBuffer = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (e) => resolve(e.target.result);
+        reader.readAsArrayBuffer(slice);
       });
 
-      let currentChunk = 0;
-      setProgress(0);
+      // Send chunk
+      conn.send({
+        type: 'file_chunk',
+        index: currentChunk,
+        data: arrayBuffer
+      });
 
-      const reader = new FileReader();
+      // CRITICAL: Wait for WRITTEN acknowledgement
+      await waitForAck();
 
-      const readNextChunk = () => {
-        const start = currentChunk * CHUNK_SIZE;
-        const end = Math.min(start + CHUNK_SIZE, file.size);
-        const slice = file.slice(start, end);
-        reader.readAsArrayBuffer(slice);
-      };
+      setProgress(Math.floor(((currentChunk + 1) / totalChunks) * 100));
+    }
 
-      reader.onload = (e) => {
-        conn.send({
-          type: 'file_chunk',
-          index: currentChunk,
-          data: e.target.result
-        });
-        currentChunk++;
-
-        setProgress(Math.floor((currentChunk / totalChunks) * 100));
-
-        if (currentChunk < totalChunks) {
-          setTimeout(readNextChunk, 0);
-        } else {
-          conn.send({ type: 'file_end' });
-          resolve();
-        }
-      };
-
-      reader.onerror = (e) => {
-        reject(new Error("Error reading file"));
-      }
-
-      readNextChunk();
-    });
+    conn.send({ type: 'file_end' });
+    // Wait for receiver to close stream properly
+    await waitForAck();
+    return true;
   };
 
   const sendFiles = async () => {
@@ -305,8 +329,8 @@ export default function App() {
       }
       toast.success('All files sent successfully!');
     } catch (err) {
-      console.error(err);
-      toast.error(err.message || 'Error sending files');
+      console.error('Send error:', err);
+      toast.error('File transfer interrupted');
     } finally {
       setSending(false);
       setProgress(0);
@@ -326,6 +350,11 @@ export default function App() {
     setSending(false);
   };
 
+  const resetSignal = () => {
+    toast('Resetting signal identity...');
+    initPeer();
+  };
+
   return (
     <div className="container">
       <Toaster position="top-center" />
@@ -341,6 +370,12 @@ export default function App() {
             <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
               <div className={`blob ${peer?.open ? 'green' : 'pink'}`}></div>
               {peer?.open ? 'SIGNAL ONLINE' : 'WAKING UP SIGNAL...'}
+              <RefreshCw
+                size={12}
+                style={{ marginLeft: '8px', cursor: 'pointer' }}
+                onClick={resetSignal}
+                title="Reset Identity"
+              />
             </div>
           </div>
           <div className="grid-2">
@@ -364,7 +399,7 @@ export default function App() {
 
           <div className="text-center">
             <div className="status-badge mb-4">
-              <div className={`blob ${status === 'connected' ? 'green' : status === 'waiting' ? 'yellow' : 'pink'}`}></div>
+              <div className={`blob ${status === 'connected' ? 'green' : (status === 'waiting' || status === 'connecting') ? 'yellow' : 'pink'}`}></div>
               {status === 'connecting' ? 'Setting up...' :
                 status === 'waiting' ? 'Waiting for sender...' :
                   'Connected!'}
