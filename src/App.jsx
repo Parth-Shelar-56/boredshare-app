@@ -4,7 +4,9 @@ import { Toaster, toast } from 'react-hot-toast';
 import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw } from 'lucide-react';
 import streamSaver from 'streamsaver';
 
-const CHUNK_SIZE = 64 * 1024; // 64 KB
+const CHUNK_SIZE = 256 * 1024; // 256 KB - Optimal for High-Latency cross-network
+const MAX_BUFFERED_AMOUNT = 2 * 1024 * 1024; // 2MB limit to prevent browser clogging
+const WINDOW_SIZE = 4; // Sliding window: send 4 chunks then wait for the first to be ACK'd
 
 function generateCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // No I, O, 1, 0
@@ -230,6 +232,7 @@ export default function App() {
 
               if (fileWriterRef.current) {
                 await fileWriterRef.current.write(u8);
+                // Send index-specific ACK 
                 connection.send({ type: 'chunk_ack', index: data.index });
               }
 
@@ -239,7 +242,7 @@ export default function App() {
               }
             } catch (e) {
               console.error("Decryption/Write error:", e);
-              toast.error("Security mismatch! Cancelling.");
+              toast.error("Integrity mismatch! Cancelling.");
               cancelTransfer();
             }
           } else if (data.type === 'file_end') {
@@ -316,10 +319,10 @@ export default function App() {
         // Setup ACK listener
         connection.on('data', (data) => {
           if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
-            if (ackPromiseRef.current) ackPromiseRef.current();
+            if (ackPromiseRef.current) ackPromiseRef.current(data.index);
           } else if (data.type === 'cancel') {
             cancelRef.current = true;
-            if (ackPromiseRef.current) ackPromiseRef.current();
+            if (ackPromiseRef.current) ackPromiseRef.current(-1);
           }
         });
       });
@@ -360,10 +363,23 @@ export default function App() {
     }
   };
 
-  const waitForAck = () => {
-    return new Promise((resolve) => {
-      ackPromiseRef.current = resolve;
+  const waitForAck = (targetIndex) => {
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('ACK_TIMEOUT')), 15000);
+      ackPromiseRef.current = (receivedIndex) => {
+        if (targetIndex === undefined || receivedIndex >= targetIndex) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      };
     });
+  };
+
+  const waitForBuffer = async (conn) => {
+    while (conn.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+      if (cancelRef.current) return;
+      await new Promise(r => setTimeout(r, 50));
+    }
   };
 
   const sendSingleFile = async (file) => {
@@ -389,28 +405,30 @@ export default function App() {
     for (let currentChunk = 0; currentChunk < totalChunks; currentChunk++) {
       if (cancelRef.current) throw new Error('CANCELLED');
 
+      // 1. Backpressure: Don't overflow the local browser pipe
+      await waitForBuffer(connRef.current);
+
       const start = currentChunk * CHUNK_SIZE;
       const end = Math.min(start + CHUNK_SIZE, file.size);
       const slice = file.slice(start, end);
 
-      // Read data efficiently
       const arrayBuffer = await slice.arrayBuffer();
-
-      // Encrypt chunk
       const { iv, encrypted } = await encryptData(arrayBuffer, keyRef.current);
 
-      // Send encrypted chunk
+      // Send encrypted chunk (Uint8Array directly for better speed)
       connRef.current.send({
         type: 'file_chunk',
         index: currentChunk,
         data: encrypted,
-        iv: Array.from(iv) // Send IV as array for serialization
+        iv: iv
       });
 
-      // CRITICAL: Wait for WRITTEN acknowledgement
-      await waitForAck();
-      if (cancelRef.current) throw new Error('CANCELLED');
+      // 2. Sliding Window: Only wait for every [WINDOW_SIZE] chunks
+      if (currentChunk % WINDOW_SIZE === 0 || currentChunk === totalChunks - 1) {
+        await waitForAck(currentChunk);
+      }
 
+      if (cancelRef.current) throw new Error('CANCELLED');
       setProgress(Math.floor(((currentChunk + 1) / totalChunks) * 100));
     }
 
