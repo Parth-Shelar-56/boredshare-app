@@ -57,10 +57,8 @@ export default function App() {
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun3.l.google.com:19302' },
-        { urls: 'stun:stun4.l.google.com:19302' },
         { urls: 'stun:global.stun.twilio.com:3478' },
-        { urls: 'stun:stun.services.mozilla.com' },
+        { urls: 'stun:stun.anyfirewall.com:3478' },
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -79,8 +77,9 @@ export default function App() {
       ],
       iceCandidatePoolSize: 10,
     },
-    debug: 2, // Log errors and warnings
-    reliable: true
+    debug: 1,
+    reliable: true,
+    secure: true
   };
 
   useEffect(() => {
@@ -178,26 +177,21 @@ export default function App() {
   };
 
   const setupDataListeners = (connection) => {
-    // SECURITY: Generate hash consistently using the provider's ID
-    const myId = connection.provider.id;
-    const peerId = connection.peer;
-    const hash = generateSecurityHash(myId, peerId);
-    setSecurityHash(hash);
-
     connection.on('data', async (data) => {
+      console.log('Received:', data.type);
+
       if (data.type === 'auth_request') {
+        // Receiver receives code from Sender
+        setSecurityHash(data.code);
         setPendingConn(connection);
-        toast('Request from: ' + data.device, { icon: '🔐' });
         return;
       }
 
       if (data.type === 'auth_response') {
         if (data.approved) {
-          const hash = generateSecurityHash(peer.id, connection.peer);
-          setSecurityHash(hash);
           setConn(connection);
           setStatus('connected');
-          toast.success('Connection Authorized!');
+          toast.success('Authorized!', { id: 'auth-toast' });
         } else {
           toast.error('Connection Rejected');
           connection.close();
@@ -369,13 +363,16 @@ export default function App() {
       });
 
       connection.on('open', () => {
-        // Handle auth flow
-        setupDataListeners(connection);
+        // Step 1: Generate a random 4-char code to show on both screens
+        const authCode = Math.random().toString(36).substring(2, 6).toUpperCase();
+        setSecurityHash(authCode);
 
-        // Step 1: Send Secure Auth Request
-        connection.send({ type: 'auth_request', device: 'Laptop/PC' });
+        // Step 2: Send Auth Request with the SHARED code
+        connection.send({ type: 'auth_request', device: 'Laptop/PC', code: authCode });
+
         setStatus('awaiting-auth');
-        toast.loading('Waiting for phone approval...', { id: 'auth-toast' });
+        setupDataListeners(connection);
+        toast.loading(`Waiting for Phone Approval (${authCode})`, { id: 'auth-toast' });
       });
 
       const handleFail = (err) => {
@@ -538,51 +535,47 @@ export default function App() {
       {pendingConn && (
         <div className="security-overlay" style={{
           position: 'fixed', top: 0, left: 0, width: '100%', height: '100%',
-          backgroundColor: 'rgba(0,0,0,0.95)', zIndex: 9999, display: 'flex',
-          alignItems: 'center', justifyContent: 'center', padding: '1rem'
+          backgroundColor: 'rgba(0,0,0,0.92)', zIndex: 9999, display: 'flex',
+          alignItems: 'center', justifyContent: 'center', padding: '1.5rem'
         }}>
-          <div className="card" style={{
-            maxWidth: '350px',
-            width: '95%',
-            maxHeight: '90vh',
-            overflowY: 'auto',
+          <div className="card auth-modal" style={{
+            maxWidth: '380px',
+            width: '100%',
             border: '4px solid #111',
-            padding: '1.25rem',
-            margin: 'auto',
-            backgroundColor: '#FDFCF8'
+            padding: '2rem',
+            backgroundColor: '#FDFCF8',
+            boxShadow: '10px 10px 0px #FF6B9E'
           }}>
             <div className="text-center">
-              <Shield size={40} style={{ color: '#FF6B9E', marginBottom: '0.5rem' }} />
-              <h2 style={{ fontWeight: 900, fontSize: '1.2rem', marginBottom: '0.25rem', textTransform: 'uppercase' }}>Secure Connect</h2>
-              <p style={{ opacity: 0.8, fontSize: '0.8rem', marginBottom: '1rem' }}>Match this code on both devices:</p>
+              <Shield size={48} style={{ color: '#FF6B9E', marginBottom: '1rem' }} />
+              <h2 style={{ fontWeight: 900, fontSize: '1.5rem', marginBottom: '0.5rem' }}>AUTHORIZE?</h2>
+              <p style={{ opacity: 0.8, fontSize: '0.9rem', marginBottom: '1.5rem' }}>Confirm this code matches your laptop:</p>
 
               <div style={{
-                fontSize: '3rem', fontWeight: 900, letterSpacing: '6px',
-                backgroundColor: '#111', color: '#E9FF70', padding: '1rem',
-                borderRadius: '12px', marginBottom: '1.5rem',
-                boxShadow: '4px 4px 0 #FF6B9E'
+                fontSize: '4rem', fontWeight: 900, letterSpacing: '8px',
+                backgroundColor: '#111', color: '#E9FF70', padding: '1.5rem',
+                borderRadius: '16px', marginBottom: '2rem',
+                border: '4px solid #FF6B9E'
               }}>
                 {securityHash}
               </div>
 
-              <div style={{ display: 'grid', gap: '0.75rem' }}>
-                <button className="btn btn-secondary" style={{ padding: '0.75rem', fontSize: '1rem' }} onClick={() => {
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <button className="btn btn-secondary" style={{ padding: '1rem' }} onClick={() => {
                   pendingConn.send({ type: 'auth_response', approved: true });
                   setConn(pendingConn);
                   setStatus('connected');
                   setPendingConn(null);
                   toast.success('Authorized!');
-                  toast.dismiss('auth-toast');
                 }}>
-                  <CheckCircle size={18} /> AUTHORIZE
+                  <CheckCircle size={24} /> APPROVE
                 </button>
-                <button className="btn btn-neutral" style={{ padding: '0.75rem', fontSize: '1rem', borderColor: '#FF6B9E', color: '#FF6B9E' }} onClick={() => {
+                <button className="btn btn-neutral" style={{ padding: '1rem', borderColor: '#FF6B9E', color: '#FF6B9E' }} onClick={() => {
                   pendingConn.send({ type: 'auth_response', approved: false });
                   setPendingConn(null);
                   toast.error('Rejected');
-                  toast.dismiss('auth-toast');
                 }}>
-                  <X size={18} /> REJECT
+                  <X size={24} /> REJECT
                 </button>
               </div>
             </div>
