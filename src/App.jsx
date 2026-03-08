@@ -51,12 +51,14 @@ export default function App() {
     host: '0.peerjs.com',
     port: 443,
     secure: true,
-    path: '/',
+    pingInterval: 5000,
     config: {
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
+        { urls: 'stun:stun3.l.google.com:19302' },
+        { urls: 'stun:stun4.l.google.com:19302' },
         { urls: 'stun:global.stun.twilio.com:3478' },
         {
           urls: 'turn:openrelay.metered.ca:80',
@@ -67,12 +69,21 @@ export default function App() {
           urls: 'turn:openrelay.metered.ca:443',
           username: 'openrelayproject',
           credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:relay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:relay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
         }
       ],
-      iceCandidatePoolSize: 10
+      iceCandidatePoolSize: 10,
     },
-    debug: 1,
-    secure: true
+    debug: 1
   };
 
   useEffect(() => {
@@ -314,15 +325,6 @@ export default function App() {
     newPeer.on('open', (id) => {
       console.log('Receiver Peer ID: ' + id);
       setStatus('waiting');
-
-      // Signaling Keep-Alive to prevent mobile browser from dropping signal
-      const signalPing = setInterval(() => {
-        if (newPeer.socket && newPeer.socket._open) {
-          newPeer.socket.send({ type: 'HEARTBEAT' });
-        }
-      }, 5000);
-      newPeer.on('close', () => clearInterval(signalPing));
-      newPeer.on('disconnected', () => clearInterval(signalPing));
     });
 
     newPeer.on('error', (err) => {
@@ -347,6 +349,8 @@ export default function App() {
   const handleSendFlow = () => {
     setView('send');
     setStatus('disconnected');
+    // Refresh signal to ensure laptop is online
+    initPeer();
   };
 
   const connectToReceiver = (e) => {
@@ -409,10 +413,16 @@ export default function App() {
 
     if (!peer || peer.destroyed) {
       const p = initPeer();
-      p.on('open', () => startConnection(p));
+      p.on('open', () => {
+        toast('Registering with relay...', { icon: '📡' });
+        setTimeout(() => startConnection(p), 1500);
+      });
     } else if (!peer.open) {
       peer.reconnect();
-      peer.once('open', () => startConnection(peer));
+      peer.once('open', () => {
+        toast('Refined connection...', { icon: '📡' });
+        setTimeout(() => startConnection(peer), 1500);
+      });
     } else {
       startConnection(peer);
     }
