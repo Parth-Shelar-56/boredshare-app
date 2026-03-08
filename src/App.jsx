@@ -52,14 +52,13 @@ export default function App() {
     port: 443,
     secure: true,
     path: '/',
-    pingInterval: 3000,
+    pingInterval: 5000,
     config: {
       iceServers: [
-        { urls: 'stun:global.stun.twilio.com:3478' },
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun.voiparound.com' },
+        { urls: 'stun:global.stun.twilio.com:3478' },
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -89,10 +88,19 @@ export default function App() {
           urls: 'turn:relay.metered.ca:443?transport=tcp',
           username: 'openrelayproject',
           credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:turn.anyfirewall.com:443',
+          username: 'anyfirewall',
+          credential: 'anyfirewall'
         }
       ],
       iceCandidatePoolSize: 10,
-    }
+      iceTransportPolicy: 'all',
+      sdpSemantics: 'unified-plan'
+    },
+    debug: 1,
+    reliable: true
   };
 
   useEffect(() => {
@@ -340,10 +348,7 @@ export default function App() {
 
     if (peer) peer.destroy();
 
-    const newPeer = new Peer(`boredshare-${newCode}`, {
-      ...peerConfig,
-      path: '/'
-    });
+    const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
 
     newPeer.on('open', (id) => {
       console.log('Receiver Peer ID: ' + id);
@@ -397,7 +402,8 @@ export default function App() {
         reliable: true,
         serialization: 'binary',
         // Cross-network stabilization
-        connectionReplyTimeout: 20000
+        connectionReplyTimeout: 20000,
+        metadata: { sender: 'peerjs-manual-handshake' }
       });
 
       connection.on('open', () => {
@@ -438,9 +444,9 @@ export default function App() {
 
       setTimeout(() => {
         if (status === 'connecting') {
-          handleFail('Timeout');
+          handleFail('Signaling Timeout. The receiver might be unreachable on this network.');
         }
-      }, 20000);
+      }, 25000);
     };
 
     if (!peer || peer.destroyed) {
