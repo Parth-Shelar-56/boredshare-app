@@ -57,6 +57,7 @@ export default function App() {
         { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:stun3.l.google.com:19302' },
         { urls: 'stun:stun4.l.google.com:19302' },
+        // Expanded TURN servers for better mobile connectivity
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -68,7 +69,12 @@ export default function App() {
           credential: 'openrelayproject'
         },
         {
-          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+          urls: 'turn:relay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:relay.metered.ca:443',
           username: 'openrelayproject',
           credential: 'openrelayproject'
         }
@@ -87,6 +93,15 @@ export default function App() {
     if (peer) peer.destroy();
 
     const newPeer = new Peer(peerConfig);
+
+    newPeer.on('error', (err) => {
+      console.error('Global Peer Error:', err);
+      if (err.type === 'peer-unavailable') {
+        toast.error('Receiver is offline or code is wrong.');
+      } else if (err.type === 'network') {
+        toast.error('Signaling bridge failed. Check your internet.');
+      }
+    });
 
     newPeer.on('disconnected', () => {
       console.log('Peer disconnected from server, reconnecting...');
@@ -134,19 +149,131 @@ export default function App() {
   };
 
   const shareVaultMetadata = () => {
-    if (!conn) return;
+    const activeConn = conn;
+    if (!activeConn) return;
     const metadata = vaultFiles.map(f => ({
       name: f.name,
       size: f.size,
       type: f.type
     }));
-    conn.send({ type: 'vault_sync', files: metadata });
+    activeConn.send({ type: 'vault_sync', files: metadata });
   };
 
   const downloadFromRemoteVault = async (fileMeta) => {
     if (!conn) return toast.error('No peer connected');
     toast(`Requesting ${fileMeta.name}...`);
     conn.send({ type: 'vault_request', filename: fileMeta.name });
+  };
+
+  const setupDataListeners = (connection) => {
+    connection.on('data', async (data) => {
+      console.log('Received data type:', data.type);
+
+      if (data.type === 'vault_sync') {
+        setRemoteVault(data.files);
+        toast.success('Remote vault discovered!');
+      } else if (data.type === 'vault_request') {
+        const fileToShare = vaultFiles.find(f => f.name === data.filename);
+        if (fileToShare) {
+          toast(`Sharing ${fileToShare.name} from vault...`);
+          sendSingleFile(fileToShare, connection);
+        } else {
+          toast.error('Requested file not found in vault');
+        }
+      } else if (data.type === 'metadata') {
+        const meta = {
+          name: data.filename,
+          type: data.filetype,
+          size: data.size,
+          totalChunks: data.chunks
+        };
+        metaRef.current = meta;
+        setReceivingFileMeta(meta);
+        setProgress(0);
+
+        try {
+          const fileStream = streamSaver.createWriteStream(data.filename, {
+            size: data.size
+          });
+          fileWriterRef.current = fileStream.getWriter();
+          connection.send({ type: 'meta_ack' });
+        } catch (e) {
+          console.error("StreamSaver error:", e);
+          toast.error("Failed to start stream");
+        }
+      } else if (data.type === 'file_chunk') {
+        if (fileWriterRef.current) {
+          try {
+            const u8 = new Uint8Array(data.data);
+            await fileWriterRef.current.write(u8);
+            connection.send({ type: 'chunk_ack', index: data.index });
+          } catch (e) {
+            console.error("Write error:", e);
+          }
+        }
+        if (metaRef.current) {
+          const perc = Math.floor(((data.index + 1) / metaRef.current.totalChunks) * 100);
+          setProgress(perc);
+        }
+      } else if (data.type === 'file_end') {
+        setProgress(100);
+        if (fileWriterRef.current) {
+          try {
+            await fileWriterRef.current.close();
+          } catch (e) {
+            console.error("Close error:", e);
+          }
+          fileWriterRef.current = null;
+        }
+        toast.success(`${metaRef.current?.name} received!`);
+        addToHistory({ name: metaRef.current.name, size: metaRef.current.size }, 'received');
+        setReceivingFileMeta(null);
+        metaRef.current = null;
+        connection.send({ type: 'file_end_ack' });
+        setTimeout(() => setProgress(0), 500);
+      } else if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
+        if (ackPromiseRef.current) {
+          ackPromiseRef.current();
+        }
+      } else if (data.type === 'cancel') {
+        if (fileWriterRef.current) {
+          fileWriterRef.current.abort();
+          fileWriterRef.current = null;
+        }
+        setReceivingFileMeta(null);
+        metaRef.current = null;
+        setProgress(0);
+        cancelRef.current = true;
+        if (ackPromiseRef.current) ackPromiseRef.current();
+        toast.error('Transfer stopped');
+      } else if (data.type === 'ping') {
+        // Just keep alive
+      }
+    });
+
+    const pingInterval = setInterval(() => {
+      if (connection.open) {
+        connection.send({ type: 'ping' });
+      } else {
+        clearInterval(pingInterval);
+      }
+    }, 5000);
+
+    connection.on('close', () => {
+      clearInterval(pingInterval);
+      setConn(null);
+      setRemoteVault([]);
+      setReceivingFileMeta(null);
+      metaRef.current = null;
+      setProgress(0);
+      if (fileWriterRef.current) {
+        fileWriterRef.current.abort();
+        fileWriterRef.current = null;
+      }
+      toast('Connection closed');
+      if (view === 'receive') setStatus('waiting');
+      else setStatus('disconnected');
+    });
   };
 
   // --------------- RECEIVER FLOW ---------------
@@ -178,98 +305,8 @@ export default function App() {
     newPeer.on('connection', (connection) => {
       setConn(connection);
       setStatus('connected');
-      toast.success('Sender connected!');
-
-      connection.on('data', async (data) => {
-        if (data.type === 'vault_sync') {
-          setRemoteVault(data.files);
-          toast.success('Remote vault discovered!');
-        } else if (data.type === 'vault_request') {
-          const fileToShare = vaultFiles.find(f => f.name === data.filename);
-          if (fileToShare) {
-            sendSingleFile(fileToShare);
-          } else {
-            toast.error('Requested file not found in vault');
-          }
-        } else if (data.type === 'metadata') {
-          const meta = {
-            name: data.filename,
-            type: data.filetype,
-            size: data.size,
-            totalChunks: data.chunks
-          };
-          metaRef.current = meta;
-          setReceivingFileMeta(meta);
-          setProgress(0);
-
-          try {
-            const fileStream = streamSaver.createWriteStream(data.filename, {
-              size: data.size
-            });
-            fileWriterRef.current = fileStream.getWriter();
-            // Send ACK for metadata
-            connection.send({ type: 'meta_ack' });
-          } catch (e) {
-            console.error("StreamSaver error:", e);
-            toast.error("Failed to start stream");
-          }
-        } else if (data.type === 'file_chunk') {
-          if (fileWriterRef.current) {
-            try {
-              const u8 = new Uint8Array(data.data);
-              await fileWriterRef.current.write(u8);
-              // CRITICAL: Send ACK after writing
-              connection.send({ type: 'chunk_ack', index: data.index });
-            } catch (e) {
-              console.error("Write error:", e);
-            }
-          }
-          if (metaRef.current) {
-            const perc = Math.floor(((data.index + 1) / metaRef.current.totalChunks) * 100);
-            setProgress(perc);
-          }
-        } else if (data.type === 'file_end') {
-          setProgress(100);
-          if (fileWriterRef.current) {
-            try {
-              await fileWriterRef.current.close();
-            } catch (e) {
-              console.error("Close error:", e);
-            }
-            fileWriterRef.current = null;
-          }
-          toast.success(`${metaRef.current?.name} received!`);
-          addToHistory({ name: metaRef.current.name, size: metaRef.current.size }, 'received');
-          setReceivingFileMeta(null);
-          metaRef.current = null;
-          connection.send({ type: 'file_end_ack' });
-          setTimeout(() => setProgress(0), 500);
-        } else if (data.type === 'cancel') {
-          if (fileWriterRef.current) {
-            fileWriterRef.current.abort();
-            fileWriterRef.current = null;
-          }
-          setReceivingFileMeta(null);
-          metaRef.current = null;
-          setProgress(0);
-          toast.error('Transfer cancelled by sender');
-        }
-      });
-
-      connection.on('close', () => {
-        setStatus('waiting');
-        setConn(null);
-        setRemoteVault([]);
-        // Clear transfer states on connection drop
-        setReceivingFileMeta(null);
-        metaRef.current = null;
-        setProgress(0);
-        if (fileWriterRef.current) {
-          fileWriterRef.current.abort();
-          fileWriterRef.current = null;
-        }
-        toast('Sender disconnected');
-      });
+      toast.success('Connected!');
+      setupDataListeners(connection);
     });
 
     setPeer(newPeer);
@@ -300,28 +337,7 @@ export default function App() {
         setConn(connection);
         setStatus('connected');
         toast.success('Connected to receiver!');
-
-        // Setup ACK listener
-        connection.on('data', async (data) => {
-          if (data.type === 'vault_sync') {
-            setRemoteVault(data.files);
-            toast.success('Remote vault discovered!');
-          } else if (data.type === 'vault_request') {
-            const fileToShare = vaultFiles.find(f => f.name === data.filename);
-            if (fileToShare) {
-              sendSingleFile(fileToShare);
-            } else {
-              toast.error('Requested file not found in vault');
-            }
-          } else if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
-            if (ackPromiseRef.current) {
-              ackPromiseRef.current();
-            }
-          } else if (data.type === 'cancel') {
-            cancelRef.current = true;
-            if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender to see cancelRef
-          }
-        });
+        setupDataListeners(connection);
       });
 
       const handleFail = (err) => {
@@ -337,16 +353,6 @@ export default function App() {
           handleFail('Timeout');
         }
       }, 20000);
-
-      connection.on('close', () => {
-        setConn(null);
-        setStatus('disconnected');
-        setRemoteVault([]);
-        // Clear transfer states on connection drop
-        cancelRef.current = true;
-        if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender loop
-        toast('Receiver closed connection');
-      });
     };
 
     if (!peer || peer.destroyed) {
@@ -377,11 +383,12 @@ export default function App() {
     });
   };
 
-  const sendSingleFile = async (file) => {
+  const sendSingleFile = async (file, targetConn = conn) => {
+    if (!targetConn) return toast.error('No connection for file transfer');
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
 
     // Send metadata
-    conn.send({
+    targetConn.send({
       type: 'metadata',
       filename: file.name,
       filetype: file.type || 'application/octet-stream',
@@ -404,7 +411,7 @@ export default function App() {
       const arrayBuffer = await slice.arrayBuffer();
 
       // Send chunk
-      conn.send({
+      targetConn.send({
         type: 'file_chunk',
         index: currentChunk,
         data: arrayBuffer
@@ -418,7 +425,7 @@ export default function App() {
     }
 
     if (cancelRef.current) throw new Error('CANCELLED');
-    conn.send({ type: 'file_end' });
+    targetConn.send({ type: 'file_end' });
     // Wait for receiver to close stream properly
     await waitForAck();
     return true;
