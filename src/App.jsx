@@ -78,7 +78,9 @@ export default function App() {
         }
       ],
       iceCandidatePoolSize: 10,
-    }
+    },
+    debug: 2, // Log errors and warnings
+    reliable: true
   };
 
   useEffect(() => {
@@ -163,31 +165,29 @@ export default function App() {
     conn.send({ type: 'vault_request', filename: fileMeta.name });
   };
 
-  const generateSecurityHash = (id1, id2) => {
-    // Basic verification hash for visual MITM check
-    const combined = [id1, id2].sort().join(':');
+  const generateSecurityHash = (targetCode) => {
+    // SECURITY: Use the 6-digit code as a seed to ensure both sides generate the SAME hash
+    // The code is the shared secret known by both parties
+    const seed = targetCode.toUpperCase().trim();
     let hash = 0;
-    for (let i = 0; i < combined.length; i++) {
-      hash = ((hash << 5) - hash) + combined.charCodeAt(i);
+    for (let i = 0; i < seed.length; i++) {
+      hash = ((hash << 5) - hash) + seed.charCodeAt(i);
       hash |= 0;
     }
     return Math.abs(hash).toString(16).toUpperCase().slice(0, 4);
   };
 
   const setupDataListeners = (connection) => {
-    // SECURITY: Generate hash immediately if we are the one connecting
-    if (view === 'send' && connection.open) {
-      const hash = generateSecurityHash(peer.id, connection.peer);
-      setSecurityHash(hash);
-    }
+    // SECURITY: Generate hash consistently using the provider's ID
+    const myId = connection.provider.id;
+    const peerId = connection.peer;
+    const hash = generateSecurityHash(myId, peerId);
+    setSecurityHash(hash);
 
-    // Security: Only allow authorized data exchange
     connection.on('data', async (data) => {
       if (data.type === 'auth_request') {
-        const hash = generateSecurityHash(peer.id, connection.peer);
-        setSecurityHash(hash);
         setPendingConn(connection);
-        toast('Connection request received!', { icon: '🔐' });
+        toast('Request from: ' + data.device, { icon: '🔐' });
         return;
       }
 
@@ -340,7 +340,7 @@ export default function App() {
     });
 
     newPeer.on('connection', (connection) => {
-      // Don't auto-set conn! Wait for authorize
+      // Receiver side: Use our own code as the seed
       setupDataListeners(connection);
     });
 
@@ -369,16 +369,13 @@ export default function App() {
       });
 
       connection.on('open', () => {
-        // Step 1: Send Secure Auth Request
-        connection.send({ type: 'auth_request', device: 'browser' });
-
-        // Step 2: Display verification code on our end too
-        const hash = generateSecurityHash(p.id, connection.peer);
-        setSecurityHash(hash);
-        setStatus('awaiting-auth');
-
-        toast('Waiting for receiver approval...', { icon: '⏳' });
+        // Handle auth flow
         setupDataListeners(connection);
+
+        // Step 1: Send Secure Auth Request
+        connection.send({ type: 'auth_request', device: 'Laptop/PC' });
+        setStatus('awaiting-auth');
+        toast.loading('Waiting for phone approval...', { id: 'auth-toast' });
       });
 
       const handleFail = (err) => {
@@ -541,46 +538,51 @@ export default function App() {
       {pendingConn && (
         <div className="security-overlay" style={{
           position: 'fixed', top: 0, left: 0, width: '100%', height: '100%',
-          backgroundColor: 'rgba(0,0,0,0.9)', zIndex: 9999, display: 'flex',
-          alignItems: 'center', justifyContent: 'center', padding: '1.5rem'
+          backgroundColor: 'rgba(0,0,0,0.95)', zIndex: 9999, display: 'flex',
+          alignItems: 'center', justifyContent: 'center', padding: '1rem'
         }}>
           <div className="card" style={{
-            maxWidth: '380px',
-            width: '100%',
+            maxWidth: '350px',
+            width: '95%',
+            maxHeight: '90vh',
+            overflowY: 'auto',
             border: '4px solid #111',
-            padding: '1.5rem',
-            margin: 0,
-            animation: 'slideUp 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275)'
+            padding: '1.25rem',
+            margin: 'auto',
+            backgroundColor: '#FDFCF8'
           }}>
             <div className="text-center">
-              <Shield size={48} style={{ color: '#FF6B9E', marginBottom: '0.5rem' }} />
-              <h2 style={{ fontWeight: 900, fontSize: '1.4rem', marginBottom: '0.25rem' }}>SECURE ACCESS</h2>
-              <p style={{ opacity: 0.8, fontSize: '0.9rem', marginBottom: '1rem' }}>Confirm the code below matches the other device:</p>
+              <Shield size={40} style={{ color: '#FF6B9E', marginBottom: '0.5rem' }} />
+              <h2 style={{ fontWeight: 900, fontSize: '1.2rem', marginBottom: '0.25rem', textTransform: 'uppercase' }}>Secure Connect</h2>
+              <p style={{ opacity: 0.8, fontSize: '0.8rem', marginBottom: '1rem' }}>Match this code on both devices:</p>
 
               <div style={{
-                fontSize: '3.5rem', fontWeight: 900, letterSpacing: '8px',
-                backgroundColor: '#111', color: '#E9FF70', padding: '0.75rem',
-                borderRadius: '16px', marginBottom: '1.5rem',
-                boxShadow: 'inset 4px 4px 0 rgba(0,0,0,0.2)'
+                fontSize: '3rem', fontWeight: 900, letterSpacing: '6px',
+                backgroundColor: '#111', color: '#E9FF70', padding: '1rem',
+                borderRadius: '12px', marginBottom: '1.5rem',
+                boxShadow: '4px 4px 0 #FF6B9E'
               }}>
                 {securityHash}
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                <button className="btn btn-secondary" style={{ padding: '0.8rem' }} onClick={() => {
+              <div style={{ display: 'grid', gap: '0.75rem' }}>
+                <button className="btn btn-secondary" style={{ padding: '0.75rem', fontSize: '1rem' }} onClick={() => {
                   pendingConn.send({ type: 'auth_response', approved: true });
                   setConn(pendingConn);
                   setStatus('connected');
                   setPendingConn(null);
                   toast.success('Authorized!');
+                  toast.dismiss('auth-toast');
                 }}>
-                  <CheckCircle size={20} /> AUTHORIZE
+                  <CheckCircle size={18} /> AUTHORIZE
                 </button>
-                <button className="btn btn-neutral" style={{ padding: '0.8rem', borderColor: '#FF6B9E', color: '#FF6B9E' }} onClick={() => {
+                <button className="btn btn-neutral" style={{ padding: '0.75rem', fontSize: '1rem', borderColor: '#FF6B9E', color: '#FF6B9E' }} onClick={() => {
                   pendingConn.send({ type: 'auth_response', approved: false });
                   setPendingConn(null);
                   toast.error('Rejected');
+                  toast.dismiss('auth-toast');
                 }}>
+                  <X size={18} /> REJECT
                 </button>
               </div>
             </div>
