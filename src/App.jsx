@@ -4,9 +4,7 @@ import { Toaster, toast } from 'react-hot-toast';
 import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw } from 'lucide-react';
 import streamSaver from 'streamsaver';
 
-const CHUNK_SIZE = 256 * 1024; // 256 KB - Optimal for High-Latency cross-network
-const MAX_BUFFERED_AMOUNT = 2 * 1024 * 1024; // 2MB limit to prevent browser clogging
-const WINDOW_SIZE = 4; // Sliding window: send 4 chunks then wait for the first to be ACK'd
+const CHUNK_SIZE = 64 * 1024; // 64 KB
 
 function generateCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // No I, O, 1, 0
@@ -17,95 +15,29 @@ function generateCode() {
   return code;
 }
 
-// --- E2EE CRYPTO UTILITIES ---
-const SALT = 'BoredShare_Secure_Salt_2024';
-
-async function deriveAESKey(code) {
-  const enc = new TextEncoder();
-  const keyMaterial = await window.crypto.subtle.importKey(
-    'raw',
-    enc.encode(code),
-    'PBKDF2',
-    false,
-    ['deriveBits', 'deriveKey']
-  );
-  return window.crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: enc.encode(SALT),
-      iterations: 100000,
-      hash: 'SHA-256'
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-async function encryptData(data, key) {
-  const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = await window.crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    data
-  );
-  return { iv, encrypted };
-}
-
-async function decryptData(encrypted, key, iv) {
-  try {
-    return await window.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv },
-      key,
-      encrypted
-    );
-  } catch (e) {
-    throw new Error('Decryption Failed: Integrity Compromised or Wrong Key');
-  }
-}
-
-async function calculateHash(blob) {
-  const buffer = await blob.arrayBuffer();
-  const hashBuffer = await window.crypto.subtle.digest('SHA-256', buffer);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-// --- END CRYPTO UTILITIES ---
-
-const Header = React.memo(() => (
-  <header className="header" style={{ marginBottom: '2rem', textAlign: 'center' }}>
-    <h1 className="title" style={{ margin: 0, fontWeight: 900, color: '#111' }}>BoredShare</h1>
-    <span className="subtitle" style={{ opacity: 0.8, fontSize: '1rem', fontWeight: 600 }}>P2P File Magic. No Servers.</span>
-  </header>
-));
-
 export default function App() {
   const [view, setView] = useState('home'); // home | send | receive
   const [code, setCode] = useState('');
+  const [peer, setPeer] = useState(null);
+  const [conn, setConn] = useState(null);
   const [status, setStatus] = useState('disconnected'); // disconnected | connecting | waiting | connected
   const [files, setFiles] = useState([]);
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
   const [sending, setSending] = useState(false);
-  const [signalOnline, setSignalOnline] = useState(false);
+  const cancelRef = useRef(false);
 
   // Refs for reliable closure access in data channel events
-  const peerRef = useRef(null);
-  const connRef = useRef(null);
-  const keyRef = useRef(null);
   const metaRef = useRef(null);
   const fileWriterRef = useRef(null);
   const ackPromiseRef = useRef(null);
-  const cancelRef = useRef(false);
 
   // Peer configuration optimized for Global Cross-Network (LTE/5G to WiFi)
   const peerConfig = {
     host: '0.peerjs.com',
     port: 443,
     secure: true,
-    pingInterval: 5000,
+    pingInterval: 3000,
     config: {
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
@@ -114,50 +46,50 @@ export default function App() {
         { urls: 'stun:stun3.l.google.com:19302' },
         { urls: 'stun:stun4.l.google.com:19302' },
         {
-          urls: [
-            'turn:openrelay.metered.ca:80',
-            'turn:openrelay.metered.ca:443',
-            'turn:openrelay.metered.ca:443?transport=tcp'
-          ],
+          urls: 'turn:openrelay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
           username: 'openrelayproject',
           credential: 'openrelayproject'
         }
       ],
-      iceCandidatePoolSize: 20,
-      iceTransportPolicy: 'all'
+      iceCandidatePoolSize: 10,
     }
   };
 
   useEffect(() => {
-    if (view === 'home' && !peerRef.current) {
+    if (view === 'home' && !peer) {
       initPeer();
     }
   }, [view]);
 
   const initPeer = () => {
-    if (peerRef.current) peerRef.current.destroy();
+    if (peer) peer.destroy();
 
     const newPeer = new Peer(peerConfig);
-    peerRef.current = newPeer;
-
-    newPeer.on('open', () => {
-      setSignalOnline(true);
-    });
 
     newPeer.on('disconnected', () => {
       console.log('Peer disconnected from server, reconnecting...');
-      setSignalOnline(false);
       newPeer.reconnect();
     });
 
+    setPeer(newPeer);
     return newPeer;
   };
 
   useEffect(() => {
     return () => {
-      if (peerRef.current) peerRef.current.destroy();
+      if (peer) peer.destroy();
     };
-  }, []);
+  }, [peer]);
 
   // --------------- RECEIVER FLOW ---------------
   const handleReceiveFlow = () => {
@@ -166,120 +98,111 @@ export default function App() {
     setView('receive');
     setStatus('connecting');
 
-    const setupReceiver = async () => {
-      if (peerRef.current) peerRef.current.destroy();
-      const targetId = `boredshare-${newCode}`;
-      console.log('Initializing Receiver Peer:', targetId);
+    if (peer) peer.destroy();
 
-      const newPeer = new Peer(targetId, peerConfig);
-      peerRef.current = newPeer;
+    const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
 
-      console.log('Deriving E2EE Key for Receiver...');
-      keyRef.current = await deriveAESKey(newCode);
+    newPeer.on('open', (id) => {
+      console.log('Receiver Peer ID: ' + id);
+      setStatus('waiting');
+    });
 
-      newPeer.on('open', (id) => {
-        console.log('Receiver Peer ID open:', id);
-        setStatus('waiting');
-        setSignalOnline(true);
-      });
+    newPeer.on('error', (err) => {
+      console.error('Receiver Error:', err);
+      if (err.type === 'unavailable-id') {
+        toast.error('Code already in use, please try again.');
+        goBack();
+      } else {
+        toast.error('Receiver Error: ' + err.type);
+      }
+    });
 
-      newPeer.on('error', (err) => {
-        console.error('Receiver Peer Error:', err);
-        if (err.type === 'unavailable-id') {
-          toast.error('Code already in use, please try again.');
-          goBack();
-        } else {
-          toast.error('Receiver Error: ' + err.type);
-        }
-      });
+    newPeer.on('connection', (connection) => {
+      setConn(connection);
+      setStatus('connected');
+      toast.success('Sender connected!');
 
-      newPeer.on('connection', (connection) => {
-        console.log('Incoming connection from sender');
-        connRef.current = connection;
-        setStatus('connected');
-        toast.success('Sender connected!');
+      connection.on('data', async (data) => {
+        if (data.type === 'metadata') {
+          const meta = {
+            name: data.filename,
+            type: data.filetype,
+            size: data.size,
+            totalChunks: data.chunks
+          };
+          metaRef.current = meta;
+          setReceivingFileMeta(meta);
+          setProgress(0);
 
-        connection.on('data', async (data) => {
-          if (data.type === 'metadata') {
-            console.log('Metadata received');
-            const meta = {
-              name: data.filename,
-              type: data.filetype,
-              size: data.size,
-              totalChunks: data.chunks
-            };
-            metaRef.current = meta;
-            setReceivingFileMeta(meta);
-            setProgress(0);
-
-            try {
-              const cleanName = data.filename.replace(/[<>:"/\\|?*]/g, '_');
-              const fileStream = streamSaver.createWriteStream(cleanName, {
-                size: data.size
-              });
-              fileWriterRef.current = fileStream.getWriter();
-              connection.send({ type: 'meta_ack' });
-            } catch (e) {
-              console.error("StreamSaver error:", e);
-              toast.error("Failed to start stream");
-            }
-          } else if (data.type === 'file_chunk') {
-            if (!keyRef.current) return;
-
-            try {
-              const decrypted = await decryptData(data.data, keyRef.current, new Uint8Array(data.iv));
-              const u8 = new Uint8Array(decrypted);
-
-              if (fileWriterRef.current) {
-                await fileWriterRef.current.write(u8);
-                // Send index-specific ACK 
-                connection.send({ type: 'chunk_ack', index: data.index });
-              }
-
-              if (metaRef.current) {
-                const perc = Math.floor(((data.index + 1) / metaRef.current.totalChunks) * 100);
-                setProgress(perc);
-              }
-            } catch (e) {
-              console.error("Decryption/Write error:", e);
-              toast.error("Integrity mismatch! Cancelling.");
-              cancelTransfer();
-            }
-          } else if (data.type === 'file_end') {
-            console.log('File received fully');
-            setProgress(100);
-            if (fileWriterRef.current) {
-              try { await fileWriterRef.current.close(); } catch (e) { }
-              fileWriterRef.current = null;
-            }
-            toast.success(`${metaRef.current?.name} received securely!`);
-            setReceivingFileMeta(null);
-            metaRef.current = null;
-            connection.send({ type: 'file_end_ack' });
-            setTimeout(() => setProgress(0), 500);
-          } else if (data.type === 'cancel') {
-            handleCancelRemote();
+          try {
+            const fileStream = streamSaver.createWriteStream(data.filename, {
+              size: data.size
+            });
+            fileWriterRef.current = fileStream.getWriter();
+            // Send ACK for metadata
+            connection.send({ type: 'meta_ack' });
+          } catch (e) {
+            console.error("StreamSaver error:", e);
+            toast.error("Failed to start stream");
           }
-        });
-
-        connection.on('close', () => {
-          setStatus('waiting');
-          connRef.current = null;
+        } else if (data.type === 'file_chunk') {
+          if (fileWriterRef.current) {
+            try {
+              const u8 = new Uint8Array(data.data);
+              await fileWriterRef.current.write(u8);
+              // CRITICAL: Send ACK after writing
+              connection.send({ type: 'chunk_ack', index: data.index });
+            } catch (e) {
+              console.error("Write error:", e);
+            }
+          }
+          if (metaRef.current) {
+            const perc = Math.floor(((data.index + 1) / metaRef.current.totalChunks) * 100);
+            setProgress(perc);
+          }
+        } else if (data.type === 'file_end') {
+          setProgress(100);
+          if (fileWriterRef.current) {
+            try {
+              await fileWriterRef.current.close();
+            } catch (e) {
+              console.error("Close error:", e);
+            }
+            fileWriterRef.current = null;
+          }
+          toast.success(`${metaRef.current?.name} received!`);
+          setReceivingFileMeta(null);
+          metaRef.current = null;
+          connection.send({ type: 'file_end_ack' });
+          setTimeout(() => setProgress(0), 500);
+        } else if (data.type === 'cancel') {
+          if (fileWriterRef.current) {
+            fileWriterRef.current.abort();
+            fileWriterRef.current = null;
+          }
           setReceivingFileMeta(null);
           metaRef.current = null;
           setProgress(0);
-          if (fileWriterRef.current) {
-            try { fileWriterRef.current.abort(); } catch (e) { }
-            fileWriterRef.current = null;
-          }
-          toast('Sender disconnected');
-        });
+          toast.error('Transfer cancelled by sender');
+        }
       });
 
-      newPeer.on('close', () => setSignalOnline(false));
-    };
+      connection.on('close', () => {
+        setStatus('waiting');
+        setConn(null);
+        // Clear transfer states on connection drop
+        setReceivingFileMeta(null);
+        metaRef.current = null;
+        setProgress(0);
+        if (fileWriterRef.current) {
+          fileWriterRef.current.abort();
+          fileWriterRef.current = null;
+        }
+        toast('Sender disconnected');
+      });
+    });
 
-    setupReceiver();
+    setPeer(newPeer);
   };
 
   // --------------- SENDER FLOW ---------------
@@ -296,11 +219,29 @@ export default function App() {
 
     const startConnection = (p) => {
       const targetId = `boredshare-${code.toUpperCase()}`;
-      console.log('Connecting to receiver:', targetId);
+      console.log('Connecting to:', targetId);
 
       const connection = p.connect(targetId, {
         reliable: true,
         serialization: 'binary'
+      });
+
+      connection.on('open', () => {
+        setConn(connection);
+        setStatus('connected');
+        toast.success('Connected to receiver!');
+
+        // Setup ACK listener
+        connection.on('data', (data) => {
+          if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
+            if (ackPromiseRef.current) {
+              ackPromiseRef.current();
+            }
+          } else if (data.type === 'cancel') {
+            cancelRef.current = true;
+            if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender to see cancelRef
+          }
+        });
       });
 
       const handleFail = (err) => {
@@ -308,24 +249,6 @@ export default function App() {
         toast.error('Failed to bridge connection. Try again.');
         setStatus('disconnected');
       };
-
-      connection.on('open', async () => {
-        console.log('P2P Channel Open, deriving E2EE keys...');
-        keyRef.current = await deriveAESKey(code.toUpperCase());
-        connRef.current = connection;
-        setStatus('connected');
-        toast.success('Secure channel established!');
-
-        // Setup ACK listener
-        connection.on('data', (data) => {
-          if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
-            if (ackPromiseRef.current) ackPromiseRef.current(data.index);
-          } else if (data.type === 'cancel') {
-            cancelRef.current = true;
-            if (ackPromiseRef.current) ackPromiseRef.current(-1);
-          }
-        });
-      });
 
       connection.on('error', handleFail);
 
@@ -336,23 +259,23 @@ export default function App() {
       }, 20000);
 
       connection.on('close', () => {
-        console.log('Connection closed per remote request');
-        connRef.current = null;
+        setConn(null);
         setStatus('disconnected');
+        // Clear transfer states on connection drop
         cancelRef.current = true;
-        if (ackPromiseRef.current) ackPromiseRef.current();
+        if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender loop
         toast('Receiver closed connection');
       });
     };
 
-    if (!peerRef.current || peerRef.current.destroyed) {
+    if (!peer || peer.destroyed) {
       const p = initPeer();
       p.on('open', () => startConnection(p));
-    } else if (!peerRef.current.open) {
-      peerRef.current.reconnect();
-      peerRef.current.once('open', () => startConnection(peerRef.current));
+    } else if (!peer.open) {
+      peer.reconnect();
+      peer.once('open', () => startConnection(peer));
     } else {
-      startConnection(peerRef.current);
+      startConnection(peer);
     }
   };
 
@@ -363,32 +286,17 @@ export default function App() {
     }
   };
 
-  const waitForAck = (targetIndex) => {
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('ACK_TIMEOUT')), 15000);
-      ackPromiseRef.current = (receivedIndex) => {
-        if (targetIndex === undefined || receivedIndex >= targetIndex) {
-          clearTimeout(timeout);
-          resolve();
-        }
-      };
+  const waitForAck = () => {
+    return new Promise((resolve) => {
+      ackPromiseRef.current = resolve;
     });
   };
 
-  const waitForBuffer = async (conn) => {
-    while (conn.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-      if (cancelRef.current) return;
-      await new Promise(r => setTimeout(r, 50));
-    }
-  };
-
   const sendSingleFile = async (file) => {
-    if (!connRef.current || !keyRef.current) throw new Error('NO_CONNECTION_OR_KEY');
-
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
 
     // Send metadata
-    connRef.current.send({
+    conn.send({
       type: 'metadata',
       filename: file.name,
       filetype: file.type || 'application/octet-stream',
@@ -405,58 +313,54 @@ export default function App() {
     for (let currentChunk = 0; currentChunk < totalChunks; currentChunk++) {
       if (cancelRef.current) throw new Error('CANCELLED');
 
-      // 1. Backpressure: Don't overflow the local browser pipe
-      await waitForBuffer(connRef.current);
-
       const start = currentChunk * CHUNK_SIZE;
       const end = Math.min(start + CHUNK_SIZE, file.size);
       const slice = file.slice(start, end);
 
-      const arrayBuffer = await slice.arrayBuffer();
-      const { iv, encrypted } = await encryptData(arrayBuffer, keyRef.current);
-
-      // Send encrypted chunk (Uint8Array directly for better speed)
-      connRef.current.send({
-        type: 'file_chunk',
-        index: currentChunk,
-        data: encrypted,
-        iv: iv
+      // Read data
+      const arrayBuffer = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (e) => resolve(e.target.result);
+        reader.readAsArrayBuffer(slice);
       });
 
-      // 2. Sliding Window: Only wait for every [WINDOW_SIZE] chunks
-      if (currentChunk % WINDOW_SIZE === 0 || currentChunk === totalChunks - 1) {
-        await waitForAck(currentChunk);
-      }
+      // Send chunk
+      conn.send({
+        type: 'file_chunk',
+        index: currentChunk,
+        data: arrayBuffer
+      });
 
+      // CRITICAL: Wait for WRITTEN acknowledgement
+      await waitForAck();
       if (cancelRef.current) throw new Error('CANCELLED');
+
       setProgress(Math.floor(((currentChunk + 1) / totalChunks) * 100));
     }
 
     if (cancelRef.current) throw new Error('CANCELLED');
-    connRef.current.send({ type: 'file_end' });
+    conn.send({ type: 'file_end' });
     // Wait for receiver to close stream properly
     await waitForAck();
     return true;
   };
 
   const sendFiles = async () => {
-    if (!connRef.current) return toast.error('No connection');
+    if (!conn) return toast.error('No connection');
     if (files.length === 0) return toast.error('No files selected');
 
     setSending(true);
-    cancelRef.current = false;
     try {
       for (const file of files) {
         toast(`Sending ${file.name}...`);
         await sendSingleFile(file);
+        toast.success(`${file.name} sent!`);
       }
       toast.success('All files sent successfully!');
     } catch (err) {
       console.error('Send error:', err);
       if (err.message === 'CANCELLED') {
         toast.error('Transfer cancelled');
-      } else if (err.message === 'NO_CONNECTION_OR_KEY') {
-        toast.error('Encryption keys lost. Reconnect.');
       } else {
         toast.error('File transfer interrupted');
       }
@@ -464,36 +368,30 @@ export default function App() {
       setSending(false);
       setProgress(0);
       setFiles([]);
+      cancelRef.current = false;
     }
   };
 
   const cancelTransfer = () => {
-    console.log('User clicked Stop Transfer');
     cancelRef.current = true;
-    if (connRef.current) {
-      connRef.current.send({ type: 'cancel' });
+    if (conn) {
+      conn.send({ type: 'cancel' });
     }
-    handleCancelRemote();
-  };
-
-  const handleCancelRemote = () => {
     setSending(false);
     setProgress(0);
     setReceivingFileMeta(null);
     metaRef.current = null;
     if (fileWriterRef.current) {
-      try { fileWriterRef.current.abort(); } catch (e) { }
+      fileWriterRef.current.abort();
       fileWriterRef.current = null;
     }
     toast('Transfer stopped');
   };
 
   const goBack = () => {
-    if (peerRef.current) peerRef.current.destroy();
-    peerRef.current = null;
-    connRef.current = null;
-    keyRef.current = null;
-    setSignalOnline(false);
+    if (peer) peer.destroy();
+    setPeer(null);
+    setConn(null);
     setCode('');
     setFiles([]);
     setProgress(0);
@@ -511,14 +409,17 @@ export default function App() {
     <div className="container">
       <Toaster position="top-center" />
 
-      <Header />
+      <header className="header">
+        <h1 className="title">BoredShare</h1><br />
+        <span className="subtitle">P2P File Magic. No Servers.</span>
+      </header>
 
       {view === 'home' && (
         <div className="card">
           <div className="text-center mb-4">
             <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
-              <div className={`blob ${signalOnline ? 'green' : 'pink'}`}></div>
-              {signalOnline ? 'SIGNAL ONLINE' : 'WAKING UP SIGNAL...'}
+              <div className={`blob ${peer?.open ? 'green' : 'pink'}`}></div>
+              {peer?.open ? 'SIGNAL ONLINE' : 'WAKING UP SIGNAL...'}
               <RefreshCw
                 size={12}
                 style={{ marginLeft: '8px', cursor: 'pointer' }}
@@ -567,25 +468,10 @@ export default function App() {
                   borderRadius: '16px',
                   padding: '1rem',
                   backgroundColor: '#FFD166',
-                  textShadow: '2px 2px 0 #fff',
-                  position: 'relative',
-                  overflow: 'hidden'
+                  textShadow: '2px 2px 0 #fff'
                 }}>
-                <span style={{ position: 'relative', zIndex: 2 }}>{code || '......'}</span>
-                <div style={{
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
-                  width: '100%',
-                  height: '100%',
-                  backgroundColor: 'rgba(255,255,255,0.1)',
-                  pointerEvents: 'none'
-                }}></div>
+                {code || '......'}
               </div>
-            </div>
-
-            <div style={{ fontSize: '0.8rem', fontWeight: 700, opacity: 0.7, marginTop: '5px' }}>
-              🔒 ENCRYPTED WITH AES-256 GCM
             </div>
 
             {receivingFileMeta && (
@@ -616,7 +502,7 @@ export default function App() {
               <div className={`blob ${status === 'connected' ? 'green' : status === 'disconnected' ? 'pink' : 'yellow'}`}></div>
               {status === 'disconnected' ? 'Needs connection' :
                 status === 'connecting' ? 'Connecting...' :
-                  'Connected & Encrypted (AES-GCM)'}
+                  'Connected & Ready!'}
             </div>
           </div>
 
