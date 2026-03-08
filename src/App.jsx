@@ -7,7 +7,6 @@ import {
 } from 'lucide-react';
 import streamSaver from 'streamsaver';
 import { QRCodeSVG } from 'qrcode.react';
-import { initDB, saveFile, getAllFiles, deleteFile } from './vault';
 
 // TURBO PERFORMANCE & SECURITY CONSTANTS
 const CHUNK_SIZE = 1024 * 1024; // 1 MB - Massive chunks for high performance
@@ -37,36 +36,21 @@ export default function App() {
   const [eta, setEta] = useState(null); // seconds
   const [connType, setConnType] = useState(null); // host | srflx | relay
   const [encryptKey, setEncryptKey] = useState(null);
-  const [showQr, setShowQr] = useState(false);
-  const [vaultFiles, setVaultFiles] = useState([]);
-  const [isDiscovering, setIsDiscovering] = useState(false);
-  const [receivedChunks, setReceivedChunks] = useState([]);
-  const [distance, setDistance] = useState(null); // Distance in meters
-  const [proximityMode, setProximityMode] = useState('global'); // global | turbo
   const [history, setHistory] = useState(() => {
     const saved = localStorage.getItem('boredshare_history');
     return saved ? JSON.parse(saved) : [];
   });
+  const [showQr, setShowQr] = useState(false);
 
   const cancelRef = useRef(false);
   const metaRef = useRef(null);
   const fileWriterRef = useRef(null);
-  const chunkRef = useRef([]); // Optimized for high-speed chunk collection
   const ackPromiseRef = useRef(null);
   const statsRef = useRef({ startTime: 0, bytesSent: 0, lastUiUpdate: 0 });
 
   useEffect(() => {
     localStorage.setItem('boredshare_history', JSON.stringify(history));
   }, [history]);
-
-  useEffect(() => {
-    loadVault();
-  }, []);
-
-  const loadVault = async () => {
-    const files = await getAllFiles();
-    setVaultFiles(files);
-  };
 
   const peerConfig = {
     host: '0.peerjs.com',
@@ -141,8 +125,6 @@ export default function App() {
     if (!conn) {
       setConnType(null);
       setEncryptKey(null);
-      setDistance(null);
-      setProximityMode('global');
       return;
     }
 
@@ -178,38 +160,6 @@ export default function App() {
     setHistory(prev => [newItem, ...prev].slice(0, 50));
   };
 
-  const getCoordinates = () => {
-    return new Promise((resolve) => {
-      if (!navigator.geolocation) return resolve(null);
-      navigator.geolocation.getCurrentPosition(
-        (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
-        () => resolve(null),
-        { enableHighAccuracy: true, timeout: 5000 }
-      );
-    });
-  };
-
-  const calculateDistance = (lat1, lon1, lat2, lon2) => {
-    const R = 6371e3; // Earth radius in meters
-    const phi1 = lat1 * Math.PI / 180;
-    const phi2 = lat2 * Math.PI / 180;
-    const dPhi = (lat2 - lat1) * Math.PI / 180;
-    const dLambda = (lon2 - lon1) * Math.PI / 180;
-    const a = Math.sin(dPhi / 2) * Math.sin(dPhi / 2) +
-      Math.cos(phi1) * Math.cos(phi2) *
-      Math.sin(dLambda / 2) * Math.sin(dLambda / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c;
-  };
-
-  const exchangeLocation = async (connection) => {
-    toast("Linking locations...", { icon: '📍' });
-    const coords = await getCoordinates();
-    if (coords) {
-      connection.send({ type: 'location_pulse', lat: coords.lat, lon: coords.lon });
-    }
-  };
-
   // --------------- RECEIVER FLOW ---------------
   const handleReceiveFlow = () => {
     const newCode = generateCode();
@@ -219,10 +169,7 @@ export default function App() {
     if (peer) peer.destroy();
 
     const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
-    newPeer.on('open', (id) => {
-      setStatus('waiting');
-    });
-
+    newPeer.on('open', () => setStatus('waiting'));
     newPeer.on('error', (err) => {
       if (err.type === 'unavailable-id') {
         toast.error('Code busy, try again');
@@ -234,33 +181,18 @@ export default function App() {
       setConn(connection);
       setStatus('connected');
       toast.success('Grounded link established!');
-      exchangeLocation(connection);
 
       connection.on('data', async (data) => {
-        if (data.type === 'location_pulse') {
-          const myCoords = await getCoordinates();
-          if (myCoords) {
-            const d = calculateDistance(myCoords.lat, myCoords.lon, data.lat, data.lon);
-            setDistance(d);
-            if (d <= 5) {
-              setProximityMode('turbo');
-              toast.success("Nearby! Switched to TURBO (Offline-Direct)", { icon: '⚡' });
-            } else {
-              setProximityMode('global');
-              toast("Global Link Active (>5m)", { icon: '🌐' });
-            }
-          }
-        } else if (data.type === 'e2ee_key') {
+        if (data.type === 'e2ee_key') {
           const key = await importKey(data.key);
           setEncryptKey(key);
           toast.success('Secure encryption active!', { icon: '🛡️' });
         } else if (data.type === 'metadata') {
-          const meta = { name: data.filename, size: data.size, totalChunks: data.chunks, mimeType: data.filetype };
+          const meta = { name: data.filename, size: data.size, totalChunks: data.chunks };
           metaRef.current = meta;
           setReceivingFileMeta(meta);
           setProgress(0);
           setSpeed(0);
-          chunkRef.current = []; // Reset chunks
 
           try {
             const fileStream = streamSaver.createWriteStream(data.filename, { size: data.size });
@@ -268,10 +200,7 @@ export default function App() {
             connection.send({ type: 'meta_ack' });
             statsRef.current = { startTime: Date.now(), bytesSent: 0, lastUiUpdate: 0 };
           } catch (e) {
-            console.warn("StreamSaver not supported, falling back to Vault-only mode");
-            // Still send ACK to start the transfer into the Vault
-            connection.send({ type: 'meta_ack' });
-            statsRef.current = { startTime: Date.now(), bytesSent: 0, lastUiUpdate: 0 };
+            toast.error("Stream error");
           }
         } else if (data.type === 'file_chunk') {
           if (fileWriterRef.current && metaRef.current) {
@@ -283,17 +212,12 @@ export default function App() {
                 chunkData = await window.crypto.subtle.decrypt(
                   { name: "AES-GCM", iv: iv },
                   encryptKey,
-                  chunkData
+                  data.data
                 );
               }
 
               const u8 = new Uint8Array(chunkData);
-              if (fileWriterRef.current) {
-                try { await fileWriterRef.current.write(u8); } catch (e) { fileWriterRef.current = null; }
-              }
-
-              // Direct collection in Ref (avoids state lag)
-              chunkRef.current.push(u8);
+              await fileWriterRef.current.write(u8);
 
               statsRef.current.bytesSent += u8.length;
               const now = Date.now();
@@ -311,30 +235,17 @@ export default function App() {
           setProgress(100);
           if (fileWriterRef.current) {
             await fileWriterRef.current.close();
-
-            // Save to Vault
-            const fullBlob = new Blob(chunkRef.current, { type: metaRef.current.mimeType });
-            await saveFile({
-              name: metaRef.current.name,
-              size: metaRef.current.size,
-              data: fullBlob,
-              date: new Date().toISOString()
-            });
-            loadVault();
-
             addToHistory({ name: metaRef.current.name, size: metaRef.current.size }, 'received');
             fileWriterRef.current = null;
           }
-          toast.success('Stored in Local Vault!', { icon: '📦' });
+          toast.success('Magic received!');
           setReceivingFileMeta(null);
-          chunkRef.current = [];
           connection.send({ type: 'file_end_ack' });
           setTimeout(() => { setProgress(0); setSpeed(0); setEta(null); }, 1000);
         } else if (data.type === 'cancel') {
           if (fileWriterRef.current) fileWriterRef.current.abort();
           fileWriterRef.current = null;
           setReceivingFileMeta(null);
-          chunkRef.current = [];
           setProgress(0);
           toast.error('Sender Aborted');
         }
@@ -372,7 +283,6 @@ export default function App() {
         setConn(connection);
         setStatus('connected');
         toast.success('Link Stable!');
-        exchangeLocation(connection);
 
         // Setup E2EE
         const key = await generateE2EEKey();
@@ -381,21 +291,7 @@ export default function App() {
         connection.send({ type: 'e2ee_key', key: base64Key });
 
         connection.on('data', (data) => {
-          if (data.type === 'location_pulse') {
-            getCoordinates().then(myCoords => {
-              if (myCoords) {
-                const d = calculateDistance(myCoords.lat, myCoords.lon, data.lat, data.lon);
-                setDistance(d);
-                if (d <= 5) {
-                  setProximityMode('turbo');
-                  toast.success("Nearby! Switched to TURBO (Offline-Direct)", { icon: '⚡' });
-                } else {
-                  setProximityMode('global');
-                  toast("Global Link Active (>5m)", { icon: '🌐' });
-                }
-              }
-            });
-          } else if (data.type === 'meta_ack' || data.type === 'file_end_ack') {
+          if (data.type === 'meta_ack' || data.type === 'file_end_ack') {
             if (ackPromiseRef.current) ackPromiseRef.current();
           } else if (data.type === 'cancel') {
             cancelRef.current = true;
@@ -521,14 +417,13 @@ export default function App() {
     return true;
   };
 
-  const sendFiles = async (vaultFile = null) => {
+  const sendFiles = async () => {
     if (!conn) return toast.error('Target lost');
-    const filesToPush = vaultFile ? [vaultFile] : files;
-    if (filesToPush.length === 0) return toast.error('Selection empty');
+    if (files.length === 0) return toast.error('Selection empty');
 
     setSending(true);
     try {
-      for (const file of filesToPush) {
+      for (const file of files) {
         toast(`Sending ${file.name}...`);
         await sendSingleFile(file);
       }
@@ -543,21 +438,6 @@ export default function App() {
       setEta(null);
       cancelRef.current = false;
     }
-  };
-
-  const downloadFromVault = (file) => {
-    const url = URL.createObjectURL(file.data);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = file.name;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const removeFileFromVault = async (id) => {
-    await deleteFile(id);
-    loadVault();
-    toast.success('Incinerated from Vault');
   };
 
   const cancelTransfer = () => {
@@ -591,8 +471,6 @@ export default function App() {
 
   const formatEta = (s) => (s && s !== Infinity) ? (s < 60 ? `${Math.ceil(s)}s` : `${Math.floor(s / 60)}m ${Math.ceil(s % 60)}s`) : '--';
 
-  const [activeTab, setActiveTab] = useState('main'); // main | vault
-
   return (
     <div className="container">
       <Toaster position="top-center" />
@@ -604,44 +482,17 @@ export default function App() {
       {view === 'home' && (
         <>
           <div className="card">
-            <div className="flex-center mb-4" style={{ justifyContent: 'center', gap: '2rem' }}>
-              <button className={`tab-btn ${activeTab === 'main' ? 'active' : ''}`} onClick={() => setActiveTab('main')}>Portal</button>
-              <button className={`tab-btn ${activeTab === 'vault' ? 'active' : ''}`} onClick={() => setActiveTab('vault')}>Vault {vaultFiles.length > 0 && <span className="badge">{vaultFiles.length}</span>}</button>
-            </div>
-
-            {activeTab === 'main' ? (
-              <>
-                <div className="text-center mb-4">
-                  <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
-                    <div className={`blob ${peer?.open ? 'green' : 'pink'}`}></div>
-                    {peer?.open ? 'ENGINE SPINNING 100%' : 'IGNITION...'}
-                    <RefreshCw size={12} className="icon-btn ml-2" onClick={initPeer} />
-                  </div>
-                </div>
-                <div className="grid-2">
-                  <button className="btn btn-primary" onClick={handleSendFlow}><UploadCloud size={24} /> Send</button>
-                  <button className="btn btn-secondary" onClick={handleReceiveFlow}><DownloadCloud size={24} /> Receive</button>
-                </div>
-              </>
-            ) : (
-              <div className="vault-list">
-                {vaultFiles.length === 0 ? <p className="empty-text">Vault is empty.</p> :
-                  vaultFiles.map(file => (
-                    <div key={file.id} className="vault-item">
-                      <div className="flex-between">
-                        <div>
-                          <p className="history-name" style={{ marginLeft: 0 }}>{file.name}</p>
-                          <p className="history-meta">{(file.size / 1024 / 1024).toFixed(1)}MB • Saved</p>
-                        </div>
-                        <div className="flex-center">
-                          <button className="icon-btn-action" onClick={() => downloadFromVault(file)} title="Save to Device"><DownloadCloud size={16} /></button>
-                          <button className="icon-btn-danger" onClick={() => removeFileFromVault(file.id)} title="Delete"><Trash2 size={16} /></button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
+            <div className="text-center mb-4">
+              <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
+                <div className={`blob ${peer?.open ? 'green' : 'pink'}`}></div>
+                {peer?.open ? 'ENGINE SPINNING 100%' : 'IGNITION...'}
+                <RefreshCw size={12} className="icon-btn ml-2" onClick={initPeer} />
               </div>
-            )}
+            </div>
+            <div className="grid-2">
+              <button className="btn btn-primary" onClick={handleSendFlow}><UploadCloud size={24} /> Send</button>
+              <button className="btn btn-secondary" onClick={handleReceiveFlow}><DownloadCloud size={24} /> Receive</button>
+            </div>
           </div>
 
           <div className="card" style={{ padding: '1rem' }}>
@@ -671,9 +522,7 @@ export default function App() {
         <div className="card">
           <div className="flex-between mb-4">
             <button className="btn btn-neutral" onClick={goBack} style={{ width: 'auto' }} disabled={sending}><ArrowLeft size={20} /> Back</button>
-            <div className="status-badge" style={{ borderColor: proximityMode === 'turbo' ? 'var(--accent-green)' : 'var(--black)', transition: 'all 0.5s' }}>
-              {proximityMode === 'turbo' && <Zap size={14} className="text-green" title="Under 5 Meters - Offline Optimized" />}
-              {distance !== null && <span style={{ fontSize: '0.7rem', borderRight: '2px solid #ddd', paddingRight: '5px' }}>{distance < 1 ? '<1m' : `${Math.floor(distance)}m`}</span>}
+            <div className="status-badge">
               {encryptKey && <Lock size={14} className="text-green" title="End-to-End Encrypted" />}
               {connType === 'relay' && <AlertTriangle size={14} className="text-pink" title="Relay connection is throttled by servers" />}
               {(connType === 'host' || connType === 'srflx') && <ShieldCheck size={14} className="text-green" title="Direct P2P Link - Max Speed" />}
@@ -715,37 +564,10 @@ export default function App() {
                 </form>
               ) : (
                 <>
-                  {proximityMode === 'turbo' && (
-                    <div className="nearby-peer-item mb-4" style={{ backgroundColor: 'white', borderStyle: 'dashed' }}>
-                      <div className="flex-center">
-                        <div className="blob green"></div>
-                        <span className="text-bold">NEARBY TURBO ACTIVE</span>
-                      </div>
-                      <span className="status-badge" style={{ fontSize: '0.6rem' }}>LAN MODE</span>
-                    </div>
-                  )}
-
                   <div className={`file-drop ${sending ? 'sending' : ''}`} onClick={() => !sending && document.getElementById('file-upload').click()}>
                     <FileUp size={48} className="mb-2" /><h3>{sending ? 'PUMPING DATA...' : 'SELECT MAGIC'}</h3>
                     <input id="file-upload" type="file" multiple style={{ display: 'none' }} onChange={handleFileSelect} disabled={sending} />
                   </div>
-
-                  {vaultFiles.length > 0 && !sending && (
-                    <div className="mb-4">
-                      <p className="input-label" style={{ fontSize: '0.8rem', marginBottom: '0.5rem' }}>OR FROM VAULT</p>
-                      <div className="file-list" style={{ maxHeight: '120px' }}>
-                        {vaultFiles.map((vf) => (
-                          <div key={vf.id} className="file-item-mini" style={{ cursor: 'pointer' }} onClick={() => sendFiles(vf)}>
-                            <div className="flex-center">
-                              <span className="file-name-mini">{vf.name}</span>
-                              <span className="file-size-mini">Vault</span>
-                            </div>
-                            <Zap size={14} className="text-pink" />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                   {files.length > 0 && (
                     <div className="file-list mb-4">
                       {files.map((f, i) => (
@@ -770,7 +592,7 @@ export default function App() {
                     </div>
                   )}
                   <div className="grid-gap-2">
-                    <button className="btn btn-primary" onClick={() => sendFiles()} disabled={files.length === 0 || sending}>
+                    <button className="btn btn-primary" onClick={sendFiles} disabled={files.length === 0 || sending}>
                       {sending ? <Loader className="spin" size={24} /> : <Zap size={24} />} {sending ? 'Sending...' : 'PUMP'}
                     </button>
                     {sending && <button className="btn btn-neutral btn-danger" onClick={cancelTransfer}>Scrap</button>}
