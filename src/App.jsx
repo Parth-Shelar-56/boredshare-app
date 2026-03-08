@@ -51,14 +51,13 @@ export default function App() {
     host: '0.peerjs.com',
     port: 443,
     secure: true,
-    pingInterval: 3000,
+    path: '/',
     config: {
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:global.stun.twilio.com:3478' },
-        { urls: 'stun:stun.anyfirewall.com:3478' },
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -68,17 +67,11 @@ export default function App() {
           urls: 'turn:openrelay.metered.ca:443',
           username: 'openrelayproject',
           credential: 'openrelayproject'
-        },
-        {
-          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-          username: 'openrelayproject',
-          credential: 'openrelayproject'
         }
       ],
-      iceCandidatePoolSize: 10,
+      iceCandidatePoolSize: 10
     },
     debug: 1,
-    reliable: true,
     secure: true
   };
 
@@ -321,6 +314,15 @@ export default function App() {
     newPeer.on('open', (id) => {
       console.log('Receiver Peer ID: ' + id);
       setStatus('waiting');
+
+      // Signaling Keep-Alive to prevent mobile browser from dropping signal
+      const signalPing = setInterval(() => {
+        if (newPeer.socket && newPeer.socket._open) {
+          newPeer.socket.send({ type: 'HEARTBEAT' });
+        }
+      }, 5000);
+      newPeer.on('close', () => clearInterval(signalPing));
+      newPeer.on('disconnected', () => clearInterval(signalPing));
     });
 
     newPeer.on('error', (err) => {
@@ -363,17 +365,32 @@ export default function App() {
       });
 
       connection.on('open', () => {
-        // Step 1: Generate a random 4-char code to show on both screens
-        const authCode = Math.random().toString(36).substring(2, 6).toUpperCase();
-        setSecurityHash(authCode);
-
-        // Step 2: Send Auth Request with the SHARED code
-        connection.send({ type: 'auth_request', device: 'Laptop/PC', code: authCode });
-
-        setStatus('awaiting-auth');
+        // Step 1: Ensure listeners are ready
         setupDataListeners(connection);
-        toast.loading(`Waiting for Phone Approval (${authCode})`, { id: 'auth-toast' });
+
+        // Step 2: Tiny delay to allow receiver to setup their listener
+        setTimeout(() => {
+          const authCode = Math.random().toString(36).substring(2, 6).toUpperCase();
+          setSecurityHash(authCode);
+
+          connection.send({
+            type: 'auth_request',
+            device: 'Laptop/PC',
+            code: authCode
+          });
+
+          setStatus('awaiting-auth');
+          toast.dismiss('auth-toast');
+          toast.loading(`Confirm Code on Phone: ${authCode}`, { id: 'auth-toast' });
+        }, 800);
       });
+
+      connection.on('error', (err) => {
+        console.error('Data Channel Error:', err);
+        toast.error('Connection timed out. Try again.');
+        setStatus('disconnected');
+      });
+
 
       const handleFail = (err) => {
         console.error('Connection failed:', err);
@@ -736,6 +753,12 @@ export default function App() {
               {status === 'connecting' ? 'Setting up...' :
                 status === 'waiting' ? 'Waiting for sender...' :
                   'Connected!'}
+              <RefreshCw
+                size={14}
+                style={{ marginLeft: '10px', cursor: 'pointer', verticalAlign: 'middle' }}
+                onClick={() => handleReceiveFlow()}
+                title="Reset Receive ID"
+              />
             </div>
 
             {status === 'connected' && (
