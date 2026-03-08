@@ -43,6 +43,10 @@ export default function App() {
   const [receivedChunks, setReceivedChunks] = useState([]);
   const [distance, setDistance] = useState(null); // Distance in meters
   const [proximityMode, setProximityMode] = useState('global'); // global | turbo
+  const [history, setHistory] = useState(() => {
+    const saved = localStorage.getItem('boredshare_history');
+    return saved ? JSON.parse(saved) : [];
+  });
 
   const cancelRef = useRef(false);
   const metaRef = useRef(null);

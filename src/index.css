@@ -156,9 +156,7 @@ body {
 .history-name {
   font-weight: 700;
   font-size: 0.95rem;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  word-break: break-all;
   margin-left: 0.5rem;
 }
 
@@ -280,7 +278,7 @@ body {
   font-family: 'Outfit', sans-serif;
   font-size: 1.1rem;
   font-weight: 900;
-  padding: 1rem 1.5rem;
+  padding: 0.8rem 1.2rem;
   border: var(--brutal-border);
   border-radius: var(--radius-md);
   box-shadow: var(--brutal-shadow-sm);
@@ -384,9 +382,8 @@ body {
 .file-name-large {
   font-weight: 800;
   font-size: 1.1rem;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  word-break: break-all;
   max-width: 70%;
 }
 
@@ -587,6 +584,8 @@ body {
   gap: 0.6rem;
   box-shadow: var(--brutal-shadow-hover);
   font-size: 0.85rem;
+  flex-wrap: wrap;
+  justify-content: center;
 }
 
 .blob {
@@ -641,7 +640,8 @@ body {
 
 @media (max-width: 600px) {
   .title {
-    font-size: 2.8rem;
+    font-size: 2.4rem;
+    -webkit-text-stroke: 2px var(--black);
   }
 
   .grid-2 {
@@ -649,7 +649,19 @@ body {
   }
 
   .receive-code-display {
-    font-size: 2.5rem;
-    letter-spacing: 4px;
+    font-size: 1.8rem;
+    letter-spacing: 2px;
+    padding: 1rem;
+  }
+
+  .status-badge {
+    padding: 0.4rem 0.6rem;
+    gap: 0.3rem;
+    font-size: 0.7rem;
+    border-width: 2px;
+  }
+
+  .card {
+    padding: 1.2rem;
   }
 }
