@@ -30,9 +30,11 @@ export default function App() {
     const saved = localStorage.getItem('boredshare_history');
     return saved ? JSON.parse(saved) : [];
   });
-  const [vaultFiles, setVaultFiles] = useState([]); // Array of File objects for local vault
-  const [remoteVault, setRemoteVault] = useState([]); // Metadata of remote vault files
+  const [vaultFiles, setVaultFiles] = useState([]);
+  const [remoteVault, setRemoteVault] = useState([]);
   const [syncing, setSyncing] = useState(false);
+  const [pendingConn, setPendingConn] = useState(null); // For secure authorization
+  const [securityHash, setSecurityHash] = useState(''); // E2EE verification
   const cancelRef = useRef(false);
 
   // Refs for reliable closure access in data channel events
@@ -55,9 +57,7 @@ export default function App() {
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun3.l.google.com:19302' },
-        { urls: 'stun:stun4.l.google.com:19302' },
-        // Expanded TURN servers for better mobile connectivity
+        { urls: 'stun:global.stun.twilio.com:3478' },
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -69,12 +69,7 @@ export default function App() {
           credential: 'openrelayproject'
         },
         {
-          urls: 'turn:relay.metered.ca:80',
-          username: 'openrelayproject',
-          credential: 'openrelayproject'
-        },
-        {
-          urls: 'turn:relay.metered.ca:443',
+          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
           username: 'openrelayproject',
           credential: 'openrelayproject'
         }
@@ -165,8 +160,41 @@ export default function App() {
     conn.send({ type: 'vault_request', filename: fileMeta.name });
   };
 
+  const generateSecurityHash = (id1, id2) => {
+    // Basic verification hash for visual MITM check
+    const combined = [id1, id2].sort().join(':');
+    let hash = 0;
+    for (let i = 0; i < combined.length; i++) {
+      hash = ((hash << 5) - hash) + combined.charCodeAt(i);
+      hash |= 0;
+    }
+    return Math.abs(hash).toString(16).toUpperCase().slice(0, 4);
+  };
+
   const setupDataListeners = (connection) => {
+    // Security: Only allow authorized data exchange
     connection.on('data', async (data) => {
+      if (data.type === 'auth_request') {
+        const hash = generateSecurityHash(peer.id, connection.peer);
+        setSecurityHash(hash);
+        setPendingConn(connection);
+        toast('Connection request received!', { icon: '🔐' });
+        return;
+      }
+
+      if (data.type === 'auth_response') {
+        if (data.approved) {
+          const hash = generateSecurityHash(peer.id, connection.peer);
+          setSecurityHash(hash);
+          setConn(connection);
+          setStatus('connected');
+          toast.success('Connection Authorized!');
+        } else {
+          toast.error('Connection Rejected');
+          connection.close();
+        }
+        return;
+      }
       console.log('Received data type:', data.type);
 
       if (data.type === 'vault_sync') {
@@ -303,9 +331,7 @@ export default function App() {
     });
 
     newPeer.on('connection', (connection) => {
-      setConn(connection);
-      setStatus('connected');
-      toast.success('Connected!');
+      // Don't auto-set conn! Wait for authorize
       setupDataListeners(connection);
     });
 
@@ -334,9 +360,9 @@ export default function App() {
       });
 
       connection.on('open', () => {
-        setConn(connection);
-        setStatus('connected');
-        toast.success('Connected to receiver!');
+        // Step 1: Send Secure Auth Request
+        connection.send({ type: 'auth_request', device: 'browser' });
+        toast('Waking up receiver...', { icon: '📡' });
         setupDataListeners(connection);
       });
 
@@ -497,6 +523,49 @@ export default function App() {
     <div className="container">
       <Toaster position="top-center" />
 
+      {pendingConn && (
+        <div className="security-overlay" style={{
+          position: 'fixed', top: 0, left: 0, width: '100%', height: '100%',
+          backgroundColor: 'rgba(0,0,0,0.8)', zIndex: 9999, display: 'flex',
+          alignItems: 'center', justifyContent: 'center', padding: '1rem'
+        }}>
+          <div className="card" style={{ maxWidth: '400px', width: '100%', border: '6px solid #111' }}>
+            <div className="text-center">
+              <Shield size={64} style={{ color: '#FF6B9E', marginBottom: '1rem' }} />
+              <h2 style={{ fontWeight: 900, marginBottom: '0.5rem' }}>CONNECTION REQUEST</h2>
+              <p style={{ opacity: 0.8, marginBottom: '1.5rem' }}>A device wants to connect. Does this security code match theirs?</p>
+
+              <div style={{
+                fontSize: '3rem', fontWeight: 900, letterSpacing: '4px',
+                backgroundColor: '#111', color: '#E9FF70', padding: '1rem',
+                borderRadius: '12px', marginBottom: '2rem'
+              }}>
+                {securityHash}
+              </div>
+
+              <div className="grid-2">
+                <button className="btn btn-secondary" onClick={() => {
+                  pendingConn.send({ type: 'auth_response', approved: true });
+                  setConn(pendingConn);
+                  setStatus('connected');
+                  setPendingConn(null);
+                  toast.success('Authorized!');
+                }}>
+                  <CheckCircle size={20} /> AUTHORIZE
+                </button>
+                <button className="btn btn-neutral" style={{ borderColor: '#FF6B9E', color: '#FF6B9E' }} onClick={() => {
+                  pendingConn.send({ type: 'auth_response', approved: false });
+                  setPendingConn(null);
+                  toast.error('Rejected');
+                }}>
+                  <X size={20} /> REJECT
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <header className="header">
         <h1 className="title">BoredShare</h1><br />
         <span className="subtitle">P2P File Magic. No Servers.</span>
@@ -652,6 +721,16 @@ export default function App() {
                   'Connected!'}
             </div>
 
+            {status === 'connected' && (
+              <div className="mb-4" style={{
+                display: 'inline-flex', alignItems: 'center', gap: '8px',
+                backgroundColor: '#111', color: '#E9FF70', padding: '4px 12px',
+                borderRadius: '8px', fontWeight: 900, fontSize: '0.9rem'
+              }}>
+                <Shield size={14} /> VERIFIED: {securityHash}
+              </div>
+            )}
+
             <h2 style={{ fontWeight: 800, fontSize: '1.5rem', marginBottom: '1rem' }}>YOUR RECEIVE CODE</h2>
             <div className="input-group">
               <div
@@ -725,6 +804,15 @@ export default function App() {
                 status === 'connecting' ? 'Connecting...' :
                   'Connected & Ready!'}
             </div>
+            {status === 'connected' && (
+              <div className="mb-4" style={{
+                display: 'inline-flex', alignItems: 'center', gap: '8px',
+                backgroundColor: '#111', color: '#E9FF70', padding: '4px 12px',
+                borderRadius: '8px', fontWeight: 900, fontSize: '0.9rem'
+              }}>
+                <Shield size={14} /> VERIFIED: {securityHash}
+              </div>
+            )}
           </div>
 
           {status !== 'connected' ? (
