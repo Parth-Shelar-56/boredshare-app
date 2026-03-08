@@ -51,15 +51,15 @@ export default function App() {
     host: '0.peerjs.com',
     port: 443,
     secure: true,
-    pingInterval: 5000,
+    path: '/',
+    pingInterval: 3000,
     config: {
       iceServers: [
+        { urls: 'stun:global.stun.twilio.com:3478' },
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun3.l.google.com:19302' },
-        { urls: 'stun:stun4.l.google.com:19302' },
-        { urls: 'stun:global.stun.twilio.com:3478' },
+        { urls: 'stun:stun.voiparound.com' },
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -67,6 +67,11 @@ export default function App() {
         },
         {
           urls: 'turn:openrelay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
           username: 'openrelayproject',
           credential: 'openrelayproject'
         },
@@ -79,11 +84,15 @@ export default function App() {
           urls: 'turn:relay.metered.ca:443',
           username: 'openrelayproject',
           credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:relay.metered.ca:443?transport=tcp',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
         }
       ],
       iceCandidatePoolSize: 10,
-    },
-    debug: 1
+    }
   };
 
   useEffect(() => {
@@ -96,6 +105,17 @@ export default function App() {
     if (peer) peer.destroy();
 
     const newPeer = new Peer(peerConfig);
+
+    newPeer.on('open', (id) => {
+      console.log('Signal established:', id);
+      const hb = setInterval(() => {
+        if (newPeer.socket && newPeer.socket._open) {
+          newPeer.socket.send({ type: 'HEARTBEAT' });
+        }
+      }, 4000);
+      newPeer.on('close', () => clearInterval(hb));
+      newPeer.on('disconnected', () => clearInterval(hb));
+    });
 
     newPeer.on('error', (err) => {
       console.error('Global Peer Error:', err);
@@ -320,11 +340,21 @@ export default function App() {
 
     if (peer) peer.destroy();
 
-    const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
+    const newPeer = new Peer(`boredshare-${newCode}`, {
+      ...peerConfig,
+      path: '/'
+    });
 
     newPeer.on('open', (id) => {
       console.log('Receiver Peer ID: ' + id);
       setStatus('waiting');
+      const hb = setInterval(() => {
+        if (newPeer.socket && newPeer.socket._open) {
+          newPeer.socket.send({ type: 'HEARTBEAT' });
+        }
+      }, 5000);
+      newPeer.on('close', () => clearInterval(hb));
+      newPeer.on('disconnected', () => clearInterval(hb));
     });
 
     newPeer.on('error', (err) => {
@@ -365,7 +395,9 @@ export default function App() {
 
       const connection = p.connect(targetId, {
         reliable: true,
-        serialization: 'binary'
+        serialization: 'binary',
+        // Cross-network stabilization
+        connectionReplyTimeout: 20000
       });
 
       connection.on('open', () => {
@@ -398,7 +430,7 @@ export default function App() {
 
       const handleFail = (err) => {
         console.error('Connection failed:', err);
-        toast.error('Failed to bridge connection. Try again.');
+        toast.error('Bridge failed. Try turning off VPN or Ad-blocker. If on WiFi/4G cross-network, try same network.', { duration: 6000 });
         setStatus('disconnected');
       };
 
