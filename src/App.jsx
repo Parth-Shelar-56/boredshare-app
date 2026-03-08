@@ -57,7 +57,10 @@ export default function App() {
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
+        { urls: 'stun:stun3.l.google.com:19302' },
+        { urls: 'stun:stun4.l.google.com:19302' },
         { urls: 'stun:global.stun.twilio.com:3478' },
+        { urls: 'stun:stun.services.mozilla.com' },
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -172,6 +175,12 @@ export default function App() {
   };
 
   const setupDataListeners = (connection) => {
+    // SECURITY: Generate hash immediately if we are the one connecting
+    if (view === 'send' && connection.open) {
+      const hash = generateSecurityHash(peer.id, connection.peer);
+      setSecurityHash(hash);
+    }
+
     // Security: Only allow authorized data exchange
     connection.on('data', async (data) => {
       if (data.type === 'auth_request') {
@@ -362,7 +371,13 @@ export default function App() {
       connection.on('open', () => {
         // Step 1: Send Secure Auth Request
         connection.send({ type: 'auth_request', device: 'browser' });
-        toast('Waking up receiver...', { icon: '📡' });
+
+        // Step 2: Display verification code on our end too
+        const hash = generateSecurityHash(p.id, connection.peer);
+        setSecurityHash(hash);
+        setStatus('awaiting-auth');
+
+        toast('Waiting for receiver approval...', { icon: '⏳' });
         setupDataListeners(connection);
       });
 
@@ -526,25 +541,33 @@ export default function App() {
       {pendingConn && (
         <div className="security-overlay" style={{
           position: 'fixed', top: 0, left: 0, width: '100%', height: '100%',
-          backgroundColor: 'rgba(0,0,0,0.8)', zIndex: 9999, display: 'flex',
-          alignItems: 'center', justifyContent: 'center', padding: '1rem'
+          backgroundColor: 'rgba(0,0,0,0.9)', zIndex: 9999, display: 'flex',
+          alignItems: 'center', justifyContent: 'center', padding: '1.5rem'
         }}>
-          <div className="card" style={{ maxWidth: '400px', width: '100%', border: '6px solid #111' }}>
+          <div className="card" style={{
+            maxWidth: '380px',
+            width: '100%',
+            border: '4px solid #111',
+            padding: '1.5rem',
+            margin: 0,
+            animation: 'slideUp 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275)'
+          }}>
             <div className="text-center">
-              <Shield size={64} style={{ color: '#FF6B9E', marginBottom: '1rem' }} />
-              <h2 style={{ fontWeight: 900, marginBottom: '0.5rem' }}>CONNECTION REQUEST</h2>
-              <p style={{ opacity: 0.8, marginBottom: '1.5rem' }}>A device wants to connect. Does this security code match theirs?</p>
+              <Shield size={48} style={{ color: '#FF6B9E', marginBottom: '0.5rem' }} />
+              <h2 style={{ fontWeight: 900, fontSize: '1.4rem', marginBottom: '0.25rem' }}>SECURE ACCESS</h2>
+              <p style={{ opacity: 0.8, fontSize: '0.9rem', marginBottom: '1rem' }}>Confirm the code below matches the other device:</p>
 
               <div style={{
-                fontSize: '3rem', fontWeight: 900, letterSpacing: '4px',
-                backgroundColor: '#111', color: '#E9FF70', padding: '1rem',
-                borderRadius: '12px', marginBottom: '2rem'
+                fontSize: '3.5rem', fontWeight: 900, letterSpacing: '8px',
+                backgroundColor: '#111', color: '#E9FF70', padding: '0.75rem',
+                borderRadius: '16px', marginBottom: '1.5rem',
+                boxShadow: 'inset 4px 4px 0 rgba(0,0,0,0.2)'
               }}>
                 {securityHash}
               </div>
 
-              <div className="grid-2">
-                <button className="btn btn-secondary" onClick={() => {
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <button className="btn btn-secondary" style={{ padding: '0.8rem' }} onClick={() => {
                   pendingConn.send({ type: 'auth_response', approved: true });
                   setConn(pendingConn);
                   setStatus('connected');
@@ -553,12 +576,11 @@ export default function App() {
                 }}>
                   <CheckCircle size={20} /> AUTHORIZE
                 </button>
-                <button className="btn btn-neutral" style={{ borderColor: '#FF6B9E', color: '#FF6B9E' }} onClick={() => {
+                <button className="btn btn-neutral" style={{ padding: '0.8rem', borderColor: '#FF6B9E', color: '#FF6B9E' }} onClick={() => {
                   pendingConn.send({ type: 'auth_response', approved: false });
                   setPendingConn(null);
                   toast.error('Rejected');
                 }}>
-                  <X size={20} /> REJECT
                 </button>
               </div>
             </div>
@@ -802,15 +824,17 @@ export default function App() {
               <div className={`blob ${status === 'connected' ? 'green' : status === 'disconnected' ? 'pink' : 'yellow'}`}></div>
               {status === 'disconnected' ? 'Needs connection' :
                 status === 'connecting' ? 'Connecting...' :
-                  'Connected & Ready!'}
+                  status === 'awaiting-auth' ? 'Verifying Security...' :
+                    'Connected & Ready!'}
             </div>
-            {status === 'connected' && (
+            {(status === 'connected' || status === 'awaiting-auth') && (
               <div className="mb-4" style={{
                 display: 'inline-flex', alignItems: 'center', gap: '8px',
-                backgroundColor: '#111', color: '#E9FF70', padding: '4px 12px',
-                borderRadius: '8px', fontWeight: 900, fontSize: '0.9rem'
+                backgroundColor: '#111', color: '#E9FF70', padding: '6px 16px',
+                borderRadius: '8px', fontWeight: 900, fontSize: '1.1rem',
+                border: '2px solid #111', boxShadow: '4px 4px 0 rgba(0,0,0,0.1)'
               }}>
-                <Shield size={14} /> VERIFIED: {securityHash}
+                <Shield size={16} /> {status === 'awaiting-auth' ? 'CONFIRM CODE ON PHONE:' : 'VERIFIED:'} {securityHash}
               </div>
             )}
           </div>
