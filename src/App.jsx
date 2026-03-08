@@ -263,14 +263,15 @@ export default function App() {
           chunkRef.current = []; // Reset chunks
 
           try {
-            // We'll still offer streamSaver for instant access, 
-            // but we'll also collect chunks for the Vault.
             const fileStream = streamSaver.createWriteStream(data.filename, { size: data.size });
             fileWriterRef.current = fileStream.getWriter();
             connection.send({ type: 'meta_ack' });
             statsRef.current = { startTime: Date.now(), bytesSent: 0, lastUiUpdate: 0 };
           } catch (e) {
-            toast.error("Stream error");
+            console.warn("StreamSaver not supported, falling back to Vault-only mode");
+            // Still send ACK to start the transfer into the Vault
+            connection.send({ type: 'meta_ack' });
+            statsRef.current = { startTime: Date.now(), bytesSent: 0, lastUiUpdate: 0 };
           }
         } else if (data.type === 'file_chunk') {
           if (fileWriterRef.current && metaRef.current) {
@@ -287,7 +288,9 @@ export default function App() {
               }
 
               const u8 = new Uint8Array(chunkData);
-              await fileWriterRef.current.write(u8);
+              if (fileWriterRef.current) {
+                try { await fileWriterRef.current.write(u8); } catch (e) { fileWriterRef.current = null; }
+              }
 
               // Direct collection in Ref (avoids state lag)
               chunkRef.current.push(u8);
@@ -767,7 +770,7 @@ export default function App() {
                     </div>
                   )}
                   <div className="grid-gap-2">
-                    <button className="btn btn-primary" onClick={sendFiles} disabled={files.length === 0 || sending}>
+                    <button className="btn btn-primary" onClick={() => sendFiles()} disabled={files.length === 0 || sending}>
                       {sending ? <Loader className="spin" size={24} /> : <Zap size={24} />} {sending ? 'Sending...' : 'PUMP'}
                     </button>
                     {sending && <button className="btn btn-neutral btn-danger" onClick={cancelTransfer}>Scrap</button>}
