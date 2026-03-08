@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Peer } from 'peerjs';
 import { Toaster, toast } from 'react-hot-toast';
-import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw, X } from 'lucide-react';
+import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw, X, QrCode } from 'lucide-react';
+import { QRCodeCanvas } from 'qrcode.react';
 import streamSaver from 'streamsaver';
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB
@@ -26,6 +27,7 @@ export default function App() {
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
   const [sending, setSending] = useState(false);
   const cancelRef = useRef(false);
+  const autoConnectRef = useRef(false);
 
   // Refs for reliable closure access in data channel events
   const metaRef = useRef(null);
@@ -69,7 +71,24 @@ export default function App() {
     if (view === 'home' && !peer) {
       initPeer();
     }
+
+    // Check for auto-connect URL parameter
+    const params = new URLSearchParams(window.location.search);
+    const connectCode = params.get('connect');
+    if (connectCode && connectCode.length === 6 && view === 'home') {
+      setCode(connectCode.toUpperCase());
+      setView('send');
+      autoConnectRef.current = true;
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
   }, [view]);
+
+  useEffect(() => {
+    if (view === 'send' && autoConnectRef.current && peer?.open) {
+      autoConnectRef.current = false;
+      connectToReceiver();
+    }
+  }, [view, peer?.open]);
 
   const initPeer = () => {
     if (peer) peer.destroy();
@@ -459,23 +478,35 @@ export default function App() {
                   'Connected!'}
             </div>
 
-            <h2 style={{ fontWeight: 800, fontSize: '1.5rem', marginBottom: '1rem' }}>YOUR RECEIVE CODE</h2>
-            <div className="input-group">
+            <h2 style={{ fontWeight: 800, fontSize: '1.2rem', marginBottom: '0.5rem' }}>YOUR RECEIVE CODE</h2>
+            <div className="input-group mb-4">
               <div
                 className="receive-code-display"
                 style={{
-                  fontSize: '4rem',
+                  fontSize: '3rem',
                   fontWeight: 900,
-                  letterSpacing: '10px',
+                  letterSpacing: '5px',
                   textAlign: 'center',
                   border: '4px solid #111',
                   borderRadius: '16px',
-                  padding: '1rem',
+                  padding: '0.5rem',
                   backgroundColor: '#FFD166',
                   textShadow: '2px 2px 0 #fff'
                 }}>
                 {code || '......'}
               </div>
+            </div>
+
+            <div className="qr-container mb-4" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem' }}>
+              <div style={{ padding: '1rem', background: '#fff', border: '4px solid #111', borderRadius: '16px', boxShadow: '8px 8px 0px #111' }}>
+                <QRCodeCanvas
+                  value={`${window.location.origin}${window.location.pathname}?connect=${code}`}
+                  size={150}
+                  level="H"
+                  includeMargin={true}
+                />
+              </div>
+              <p style={{ fontWeight: 800, fontSize: '0.9rem' }}>Scan with Phone / Google Lens</p>
             </div>
 
             {receivingFileMeta && (
