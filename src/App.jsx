@@ -87,6 +87,7 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
   const [sending, setSending] = useState(false);
+  const [signalOnline, setSignalOnline] = useState(false);
 
   // Refs for reliable closure access in data channel events
   const peerRef = useRef(null);
@@ -142,8 +143,13 @@ export default function App() {
     const newPeer = new Peer(peerConfig);
     peerRef.current = newPeer;
 
+    newPeer.on('open', () => {
+      setSignalOnline(true);
+    });
+
     newPeer.on('disconnected', () => {
       console.log('Peer disconnected from server, reconnecting...');
+      setSignalOnline(false);
       newPeer.reconnect();
     });
 
@@ -165,19 +171,23 @@ export default function App() {
 
     const setupReceiver = async () => {
       if (peerRef.current) peerRef.current.destroy();
-      const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
+      const targetId = `boredshare-${newCode}`;
+      console.log('Initializing Receiver Peer:', targetId);
+
+      const newPeer = new Peer(targetId, peerConfig);
       peerRef.current = newPeer;
 
       console.log('Deriving E2EE Key for Receiver...');
       keyRef.current = await deriveAESKey(newCode);
 
       newPeer.on('open', (id) => {
-        console.log('Receiver Peer ID: ' + id);
+        console.log('Receiver Peer ID open:', id);
         setStatus('waiting');
+        setSignalOnline(true);
       });
 
       newPeer.on('error', (err) => {
-        console.error('Receiver Error:', err);
+        console.error('Receiver Peer Error:', err);
         if (err.type === 'unavailable-id') {
           toast.error('Code already in use, please try again.');
           goBack();
@@ -187,12 +197,14 @@ export default function App() {
       });
 
       newPeer.on('connection', (connection) => {
+        console.log('Incoming connection from sender');
         connRef.current = connection;
         setStatus('connected');
         toast.success('Sender connected!');
 
         connection.on('data', async (data) => {
           if (data.type === 'metadata') {
+            console.log('Metadata received');
             const meta = {
               name: data.filename,
               type: data.filetype,
@@ -215,7 +227,7 @@ export default function App() {
               toast.error("Failed to start stream");
             }
           } else if (data.type === 'file_chunk') {
-            if (!keyRef.current) return console.warn("No key yet!");
+            if (!keyRef.current) return;
 
             try {
               const decrypted = await decryptData(data.data, keyRef.current, new Uint8Array(data.iv));
@@ -236,12 +248,13 @@ export default function App() {
               cancelTransfer();
             }
           } else if (data.type === 'file_end') {
+            console.log('File received fully');
             setProgress(100);
             if (fileWriterRef.current) {
               try { await fileWriterRef.current.close(); } catch (e) { }
               fileWriterRef.current = null;
             }
-            toast.success(`${metaRef.current?.name} received securely! (Integrity Verified)`);
+            toast.success(`${metaRef.current?.name} received securely!`);
             setReceivingFileMeta(null);
             metaRef.current = null;
             connection.send({ type: 'file_end_ack' });
@@ -264,6 +277,8 @@ export default function App() {
           toast('Sender disconnected');
         });
       });
+
+      newPeer.on('close', () => setSignalOnline(false));
     };
 
     setupReceiver();
@@ -283,31 +298,33 @@ export default function App() {
 
     const startConnection = (p) => {
       const targetId = `boredshare-${code.toUpperCase()}`;
-      console.log('Connecting to:', targetId);
+      console.log('Connecting to receiver:', targetId);
 
       const connection = p.connect(targetId, {
         reliable: true,
         serialization: 'binary'
       });
 
-      connection.on('open', async () => {
-        // Derive key for sender
-        const key = await deriveAESKey(code.toUpperCase());
-        setE2eeKey(key);
+      const handleFail = (err) => {
+        console.error('Connection failed:', err);
+        toast.error('Failed to bridge connection. Try again.');
+        setStatus('disconnected');
+      };
 
-        setConn(connection);
+      connection.on('open', async () => {
+        console.log('P2P Channel Open, deriving E2EE keys...');
+        keyRef.current = await deriveAESKey(code.toUpperCase());
+        connRef.current = connection;
         setStatus('connected');
         toast.success('Secure channel established!');
 
         // Setup ACK listener
         connection.on('data', (data) => {
           if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
-            if (ackPromiseRef.current) {
-              ackPromiseRef.current();
-            }
+            if (ackPromiseRef.current) ackPromiseRef.current();
           } else if (data.type === 'cancel') {
             cancelRef.current = true;
-            if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender to see cancelRef
+            if (ackPromiseRef.current) ackPromiseRef.current();
           }
         });
       });
@@ -321,6 +338,7 @@ export default function App() {
       }, 20000);
 
       connection.on('close', () => {
+        console.log('Connection closed per remote request');
         connRef.current = null;
         setStatus('disconnected');
         cancelRef.current = true;
@@ -402,7 +420,7 @@ export default function App() {
     }
 
     if (cancelRef.current) throw new Error('CANCELLED');
-    conn.send({ type: 'file_end' });
+    connRef.current.send({ type: 'file_end' });
     // Wait for receiver to close stream properly
     await waitForAck();
     return true;
@@ -462,6 +480,7 @@ export default function App() {
     peerRef.current = null;
     connRef.current = null;
     keyRef.current = null;
+    setSignalOnline(false);
     setCode('');
     setFiles([]);
     setProgress(0);
@@ -485,8 +504,8 @@ export default function App() {
         <div className="card">
           <div className="text-center mb-4">
             <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
-              <div className={`blob ${peerRef.current?.open ? 'green' : 'pink'}`}></div>
-              {peerRef.current?.open ? 'SIGNAL ONLINE' : 'WAKING UP SIGNAL...'}
+              <div className={`blob ${signalOnline ? 'green' : 'pink'}`}></div>
+              {signalOnline ? 'SIGNAL ONLINE' : 'WAKING UP SIGNAL...'}
               <RefreshCw
                 size={12}
                 style={{ marginLeft: '8px', cursor: 'pointer' }}
