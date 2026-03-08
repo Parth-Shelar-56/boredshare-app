@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Peer } from 'peerjs';
 import { Toaster, toast } from 'react-hot-toast';
-import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw, X } from 'lucide-react';
+import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw, X, Clock, Trash2 } from 'lucide-react';
 import streamSaver from 'streamsaver';
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB
@@ -25,12 +25,20 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
   const [sending, setSending] = useState(false);
+  const [history, setHistory] = useState(() => {
+    const saved = localStorage.getItem('boredshare_history');
+    return saved ? JSON.parse(saved) : [];
+  });
   const cancelRef = useRef(false);
 
   // Refs for reliable closure access in data channel events
   const metaRef = useRef(null);
   const fileWriterRef = useRef(null);
   const ackPromiseRef = useRef(null);
+
+  useEffect(() => {
+    localStorage.setItem('boredshare_history', JSON.stringify(history));
+  }, [history]);
 
   // Peer configuration optimized for Global Cross-Network (LTE/5G to WiFi)
   const peerConfig = {
@@ -83,6 +91,23 @@ export default function App() {
 
     setPeer(newPeer);
     return newPeer;
+  };
+
+  const addToHistory = (file, type) => {
+    const entry = {
+      id: Date.now() + Math.random().toString(36).substr(2, 5),
+      name: file.name || file,
+      size: file.size,
+      timestamp: new Date().toISOString(),
+      type: type // 'sent' | 'received'
+    };
+    setHistory(prev => [entry, ...prev].slice(0, 50));
+  };
+
+  const clearHistory = () => {
+    if (window.confirm('Clear all sharing logs?')) {
+      setHistory([]);
+    }
   };
 
   useEffect(() => {
@@ -171,6 +196,7 @@ export default function App() {
             fileWriterRef.current = null;
           }
           toast.success(`${metaRef.current?.name} received!`);
+          addToHistory({ name: metaRef.current.name, size: metaRef.current.size }, 'received');
           setReceivingFileMeta(null);
           metaRef.current = null;
           connection.send({ type: 'file_end_ack' });
@@ -358,6 +384,7 @@ export default function App() {
       for (const file of files) {
         toast(`Sending ${file.name}...`);
         await sendSingleFile(file);
+        addToHistory(file, 'sent');
         toast.success(`${file.name} sent!`);
       }
       toast.success('All files sent successfully!');
@@ -441,6 +468,66 @@ export default function App() {
               <DownloadCloud size={24} />
               Receive Files
             </button>
+          </div>
+          <button className="btn btn-neutral mt-4" onClick={() => setView('history')} style={{ width: '100%', borderColor: '#111' }}>
+            <Clock size={24} />
+            Shared Logs
+          </button>
+        </div>
+      )}
+
+      {view === 'history' && (
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
+            <button className="btn btn-neutral" onClick={() => setView('home')} style={{ width: 'auto', marginBottom: 0 }}>
+              <ArrowLeft size={20} /> Back
+            </button>
+            <button className="btn btn-neutral" onClick={clearHistory} style={{ width: 'auto', marginBottom: 0, borderColor: '#ff4b91', color: '#ff4b91' }}>
+              <Trash2 size={20} /> Clear
+            </button>
+          </div>
+
+          <h2 style={{ fontWeight: 800, fontSize: '1.5rem', marginBottom: '1rem' }}>RECENT ACTIVITY</h2>
+
+          <div className="history-list" style={{ maxHeight: '400px', overflowY: 'auto' }}>
+            {history.length === 0 ? (
+              <div className="text-center py-8" style={{ border: '2px dashed #ccc', borderRadius: '12px', color: '#666' }}>
+                No recent activity logged.
+              </div>
+            ) : (
+              history.map(item => (
+                <div key={item.id} className="history-item" style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  padding: '0.75rem',
+                  border: '2px solid #111',
+                  borderRadius: '12px',
+                  marginBottom: '0.75rem',
+                  backgroundColor: item.type === 'sent' ? '#E9FF70' : '#4ECDC4',
+                  boxShadow: '4px 4px 0px #111'
+                }}>
+                  <div style={{
+                    width: '40px',
+                    height: '40px',
+                    borderRadius: '50%',
+                    backgroundColor: '#fff',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    border: '2px solid #111',
+                    marginRight: '1rem'
+                  }}>
+                    {item.type === 'sent' ? <UploadCloud size={20} /> : <DownloadCloud size={20} />}
+                  </div>
+                  <div style={{ flex: 1, overflow: 'hidden' }}>
+                    <p style={{ fontWeight: 800, margin: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.name}</p>
+                    <p style={{ margin: 0, fontSize: '0.8rem', opacity: 0.8 }}>
+                      {(item.size / 1024 / 1024).toFixed(2)} MB • {new Date(item.timestamp).toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </div>
       )}
