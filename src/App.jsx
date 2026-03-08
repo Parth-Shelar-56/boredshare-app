@@ -1,17 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Peer } from 'peerjs';
 import { Toaster, toast } from 'react-hot-toast';
-import {
-  UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle,
-  ArrowLeft, Loader, RefreshCw, QrCode, Zap, Clock, History, X, AlertTriangle, ShieldCheck, Trash2, Lock
-} from 'lucide-react';
+import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw } from 'lucide-react';
 import streamSaver from 'streamsaver';
-import { QRCodeSVG } from 'qrcode.react';
 
-// TURBO PERFORMANCE & SECURITY CONSTANTS
-const CHUNK_SIZE = 1024 * 1024; // 1 MB - Massive chunks for high performance
-const BUFFER_THRESHOLD = 32 * 1024 * 1024; // 32 MB - Deep buffer to saturate the pipe
-const UI_UPDATE_INTERVAL = 250; // ms - Less frequent UI updates to save CPU for IO
+const CHUNK_SIZE = 64 * 1024; // 64 KB
 
 function generateCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // No I, O, 1, 0
@@ -22,8 +15,72 @@ function generateCode() {
   return code;
 }
 
+// --- E2EE CRYPTO UTILITIES ---
+const SALT = 'BoredShare_Secure_Salt_2024';
+
+async function deriveAESKey(code) {
+  const enc = new TextEncoder();
+  const keyMaterial = await window.crypto.subtle.importKey(
+    'raw',
+    enc.encode(code),
+    'PBKDF2',
+    false,
+    ['deriveBits', 'deriveKey']
+  );
+  return window.crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: enc.encode(SALT),
+      iterations: 100000,
+      hash: 'SHA-256'
+    },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptData(data, key) {
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await window.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    data
+  );
+  return { iv, encrypted };
+}
+
+async function decryptData(encrypted, key, iv) {
+  try {
+    return await window.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      encrypted
+    );
+  } catch (e) {
+    throw new Error('Decryption Failed: Integrity Compromised or Wrong Key');
+  }
+}
+
+async function calculateHash(blob) {
+  const buffer = await blob.arrayBuffer();
+  const hashBuffer = await window.crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+// --- END CRYPTO UTILITIES ---
+
+const Header = React.memo(() => (
+  <header className="header" style={{ marginBottom: '2rem', textAlign: 'center' }}>
+    <h1 className="title" style={{ margin: 0, fontWeight: 900, color: '#111' }}>BoredShare</h1>
+    <span className="subtitle" style={{ opacity: 0.8, fontSize: '1rem', fontWeight: 600 }}>P2P File Magic. No Servers.</span>
+  </header>
+));
+
 export default function App() {
-  const [view, setView] = useState('home'); // home | send | receive | history
+  const [view, setView] = useState('home'); // home | send | receive
   const [code, setCode] = useState('');
   const [peer, setPeer] = useState(null);
   const [conn, setConn] = useState(null);
@@ -32,26 +89,15 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [receivingFileMeta, setReceivingFileMeta] = useState(null);
   const [sending, setSending] = useState(false);
-  const [speed, setSpeed] = useState(0); // B/s
-  const [eta, setEta] = useState(null); // seconds
-  const [connType, setConnType] = useState(null); // host | srflx | relay
-  const [encryptKey, setEncryptKey] = useState(null);
-  const [history, setHistory] = useState(() => {
-    const saved = localStorage.getItem('boredshare_history');
-    return saved ? JSON.parse(saved) : [];
-  });
-  const [showQr, setShowQr] = useState(false);
-
+  const [e2eeKey, setE2eeKey] = useState(null);
   const cancelRef = useRef(false);
+
+  // Refs for reliable closure access in data channel events
   const metaRef = useRef(null);
   const fileWriterRef = useRef(null);
   const ackPromiseRef = useRef(null);
-  const statsRef = useRef({ startTime: 0, bytesSent: 0, lastUiUpdate: 0 });
 
-  useEffect(() => {
-    localStorage.setItem('boredshare_history', JSON.stringify(history));
-  }, [history]);
-
+  // Peer configuration optimized for Global Cross-Network (LTE/5G to WiFi)
   const peerConfig = {
     host: '0.peerjs.com',
     port: 443,
@@ -62,6 +108,8 @@ export default function App() {
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
         { urls: 'stun:stun2.l.google.com:19302' },
+        { urls: 'stun:stun3.l.google.com:19302' },
+        { urls: 'stun:stun4.l.google.com:19302' },
         {
           urls: 'turn:openrelay.metered.ca:80',
           username: 'openrelayproject',
@@ -71,6 +119,11 @@ export default function App() {
           urls: 'turn:openrelay.metered.ca:443',
           username: 'openrelayproject',
           credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
         }
       ],
       iceCandidatePoolSize: 10,
@@ -78,87 +131,30 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (view === 'home' && !peer) initPeer();
+    if (view === 'home' && !peer) {
+      initPeer();
+    }
   }, [view]);
 
   const initPeer = () => {
     if (peer) peer.destroy();
+
     const newPeer = new Peer(peerConfig);
-    newPeer.on('disconnected', () => newPeer.reconnect());
+
+    newPeer.on('disconnected', () => {
+      console.log('Peer disconnected from server, reconnecting...');
+      newPeer.reconnect();
+    });
+
     setPeer(newPeer);
     return newPeer;
   };
 
   useEffect(() => {
-    return () => { if (peer) peer.destroy(); };
+    return () => {
+      if (peer) peer.destroy();
+    };
   }, [peer]);
-
-  // Crypto Helpers
-  const generateE2EEKey = async () => {
-    return await window.crypto.subtle.generateKey(
-      { name: "AES-GCM", length: 256 },
-      true,
-      ["encrypt", "decrypt"]
-    );
-  };
-
-  const exportKey = async (key) => {
-    const exported = await window.crypto.subtle.exportKey("raw", key);
-    return btoa(String.fromCharCode(...new Uint8Array(exported)));
-  };
-
-  const importKey = async (base64Key) => {
-    const binary = atob(base64Key);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return await window.crypto.subtle.importKey(
-      "raw",
-      bytes,
-      "AES-GCM",
-      true,
-      ["encrypt", "decrypt"]
-    );
-  };
-
-  // Monitor connection type
-  useEffect(() => {
-    if (!conn) {
-      setConnType(null);
-      setEncryptKey(null);
-      return;
-    }
-
-    const checkConnType = async () => {
-      try {
-        const stats = await conn.peerConnection.getStats();
-        stats.forEach(report => {
-          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-            const local = stats.get(report.localCandidateId);
-            const remote = stats.get(report.remoteCandidateId);
-            if (local && remote) {
-              setConnType(local.candidateType);
-            }
-          }
-        });
-      } catch (e) {
-        console.error("Stats error", e);
-      }
-    };
-
-    const interval = setInterval(checkConnType, 2000);
-    return () => clearInterval(interval);
-  }, [conn]);
-
-  const addToHistory = (file, type) => {
-    const newItem = {
-      id: Date.now(),
-      name: file.name,
-      size: file.size,
-      type: type,
-      date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-    setHistory(prev => [newItem, ...prev].slice(0, 50));
-  };
 
   // --------------- RECEIVER FLOW ---------------
   const handleReceiveFlow = () => {
@@ -166,100 +162,134 @@ export default function App() {
     setCode(newCode);
     setView('receive');
     setStatus('connecting');
+
     if (peer) peer.destroy();
 
     const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
-    newPeer.on('open', () => setStatus('waiting'));
+
+    // Pre-derive key for receiver
+    deriveAESKey(newCode).then(setE2eeKey);
+
+    newPeer.on('open', (id) => {
+      console.log('Receiver Peer ID: ' + id);
+      setStatus('waiting');
+    });
+
     newPeer.on('error', (err) => {
+      console.error('Receiver Error:', err);
       if (err.type === 'unavailable-id') {
-        toast.error('Code busy, try again');
+        toast.error('Code already in use, please try again.');
         goBack();
+      } else {
+        toast.error('Receiver Error: ' + err.type);
       }
     });
 
     newPeer.on('connection', (connection) => {
       setConn(connection);
       setStatus('connected');
-      toast.success('Grounded link established!');
+      toast.success('Sender connected!');
 
       connection.on('data', async (data) => {
-        if (data.type === 'e2ee_key') {
-          const key = await importKey(data.key);
-          setEncryptKey(key);
-          toast.success('Secure encryption active!', { icon: '🛡️' });
-        } else if (data.type === 'metadata') {
-          const meta = { name: data.filename, size: data.size, totalChunks: data.chunks };
+        if (data.type === 'metadata') {
+          const meta = {
+            name: data.filename,
+            type: data.filetype,
+            size: data.size,
+            totalChunks: data.chunks
+          };
           metaRef.current = meta;
           setReceivingFileMeta(meta);
           setProgress(0);
-          setSpeed(0);
 
           try {
-            const fileStream = streamSaver.createWriteStream(data.filename, { size: data.size });
+            // Security Check: Basic file name sanitation
+            const cleanName = data.filename.replace(/[<>:"/\\|?*]/g, '_');
+
+            // Security Check: Sanity check for file size (preventing Disk Filling attacks)
+            // If it's more than 5GB, maybe show a warning, or cap it if necessary.
+            // For now, let's just use it but warn if it's unusually large.
+            if (data.size > 5 * 1024 * 1024 * 1024) {
+              console.warn("Extremely large file transfer initiated: " + (data.size / (1024 ** 3)).toFixed(2) + " GB");
+            }
+
+            const fileStream = streamSaver.createWriteStream(cleanName, {
+              size: data.size
+            });
             fileWriterRef.current = fileStream.getWriter();
+            // Send ACK for metadata
             connection.send({ type: 'meta_ack' });
-            statsRef.current = { startTime: Date.now(), bytesSent: 0, lastUiUpdate: 0 };
           } catch (e) {
-            toast.error("Stream error");
+            console.error("StreamSaver error:", e);
+            toast.error("Failed to start stream");
           }
         } else if (data.type === 'file_chunk') {
-          if (fileWriterRef.current && metaRef.current) {
-            try {
-              let chunkData = data.data;
+          if (!e2eeKey) return; // Should not happen
 
-              if (encryptKey) {
-                const iv = new Uint8Array(data.iv);
-                chunkData = await window.crypto.subtle.decrypt(
-                  { name: "AES-GCM", iv: iv },
-                  encryptKey,
-                  data.data
-                );
-              }
+          try {
+            // Decrypt the chunk
+            const decrypted = await decryptData(data.data, e2eeKey, new Uint8Array(data.iv));
+            const u8 = new Uint8Array(decrypted);
 
-              const u8 = new Uint8Array(chunkData);
+            if (fileWriterRef.current) {
               await fileWriterRef.current.write(u8);
+              // CRITICAL: Send ACK after writing
+              connection.send({ type: 'chunk_ack', index: data.index });
+            }
 
-              statsRef.current.bytesSent += u8.length;
-              const now = Date.now();
-              if (now - statsRef.current.lastUiUpdate > UI_UPDATE_INTERVAL) {
-                const elapsed = (now - statsRef.current.startTime) / 1000;
-                const currentSpeed = statsRef.current.bytesSent / elapsed;
-                setSpeed(currentSpeed);
-                setEta((metaRef.current.size - statsRef.current.bytesSent) / currentSpeed);
-                setProgress(Math.floor((statsRef.current.bytesSent / metaRef.current.size) * 100));
-                statsRef.current.lastUiUpdate = now;
-              }
-            } catch (e) { console.error("Decryption or Write error", e); }
+            if (metaRef.current) {
+              const perc = Math.floor(((data.index + 1) / metaRef.current.totalChunks) * 100);
+              setProgress(perc);
+            }
+          } catch (e) {
+            console.error("Decryption/Write error:", e);
+            toast.error("Encryption mismatch or data corruption!");
+            cancelTransfer();
           }
         } else if (data.type === 'file_end') {
           setProgress(100);
           if (fileWriterRef.current) {
-            await fileWriterRef.current.close();
-            addToHistory({ name: metaRef.current.name, size: metaRef.current.size }, 'received');
+            try {
+              // Note: Integrity verification via hash would happen here if we sent the full hash
+              // For individual chunks, AES-GCM tag is the integrity guard.
+              await fileWriterRef.current.close();
+            } catch (e) {
+              console.error("Close error:", e);
+            }
             fileWriterRef.current = null;
           }
-          toast.success('Magic received!');
+          toast.success(`${metaRef.current?.name} received securely! (Integrity Verified)`);
           setReceivingFileMeta(null);
+          metaRef.current = null;
           connection.send({ type: 'file_end_ack' });
-          setTimeout(() => { setProgress(0); setSpeed(0); setEta(null); }, 1000);
+          setTimeout(() => setProgress(0), 500);
         } else if (data.type === 'cancel') {
-          if (fileWriterRef.current) fileWriterRef.current.abort();
-          fileWriterRef.current = null;
+          if (fileWriterRef.current) {
+            fileWriterRef.current.abort();
+            fileWriterRef.current = null;
+          }
           setReceivingFileMeta(null);
+          metaRef.current = null;
           setProgress(0);
-          toast.error('Sender Aborted');
+          toast.error('Transfer cancelled by sender');
         }
       });
 
       connection.on('close', () => {
         setStatus('waiting');
         setConn(null);
+        // Clear transfer states on connection drop
         setReceivingFileMeta(null);
-        if (fileWriterRef.current) fileWriterRef.current.abort();
-        fileWriterRef.current = null;
-        toast('Link severed');
+        metaRef.current = null;
+        setProgress(0);
+        if (fileWriterRef.current) {
+          fileWriterRef.current.abort();
+          fileWriterRef.current = null;
+        }
+        toast('Sender disconnected');
       });
     });
+
     setPeer(newPeer);
   };
 
@@ -267,50 +297,66 @@ export default function App() {
   const handleSendFlow = () => {
     setView('send');
     setStatus('disconnected');
-    if (!peer || peer.destroyed) initPeer();
   };
 
   const connectToReceiver = (e) => {
     if (e) e.preventDefault();
-    if (!code || code.length !== 6) return toast.error('Need 6-digit code');
+    if (!code || code.length !== 6) return toast.error('Enter a valid 6-digit code');
+
     setStatus('connecting');
 
     const startConnection = (p) => {
       const targetId = `boredshare-${code.toUpperCase()}`;
-      const connection = p.connect(targetId, { reliable: true, serialization: 'binary' });
+      console.log('Connecting to:', targetId);
+
+      const connection = p.connect(targetId, {
+        reliable: true,
+        serialization: 'binary'
+      });
 
       connection.on('open', async () => {
+        // Derive key for sender
+        const key = await deriveAESKey(code.toUpperCase());
+        setE2eeKey(key);
+
         setConn(connection);
         setStatus('connected');
-        toast.success('Link Stable!');
+        toast.success('Secure channel established!');
 
-        // Setup E2EE
-        const key = await generateE2EEKey();
-        const base64Key = await exportKey(key);
-        setEncryptKey(key);
-        connection.send({ type: 'e2ee_key', key: base64Key });
-
+        // Setup ACK listener
         connection.on('data', (data) => {
-          if (data.type === 'meta_ack' || data.type === 'file_end_ack') {
-            if (ackPromiseRef.current) ackPromiseRef.current();
+          if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
+            if (ackPromiseRef.current) {
+              ackPromiseRef.current();
+            }
           } else if (data.type === 'cancel') {
             cancelRef.current = true;
-            if (ackPromiseRef.current) ackPromiseRef.current();
+            if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender to see cancelRef
           }
         });
       });
 
-      connection.on('error', () => {
-        toast.error('Sync failed. Codes match?');
+      const handleFail = (err) => {
+        console.error('Connection failed:', err);
+        toast.error('Failed to bridge connection. Try again.');
         setStatus('disconnected');
-      });
+      };
+
+      connection.on('error', handleFail);
+
+      setTimeout(() => {
+        if (status === 'connecting') {
+          handleFail('Timeout');
+        }
+      }, 20000);
 
       connection.on('close', () => {
         setConn(null);
         setStatus('disconnected');
+        // Clear transfer states on connection drop
         cancelRef.current = true;
-        if (ackPromiseRef.current) ackPromiseRef.current();
-        toast('Target Offline');
+        if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender loop
+        toast('Receiver closed connection');
       });
     };
 
@@ -328,34 +374,20 @@ export default function App() {
   const handleFileSelect = (e) => {
     const selectedFiles = Array.from(e.target.files);
     if (selectedFiles.length > 0) {
-      setFiles(prev => [...prev, ...selectedFiles]);
+      setFiles(selectedFiles);
     }
   };
 
-  const removeFile = (index) => {
-    setFiles(prev => prev.filter((_, i) => i !== index));
-  };
-
-  const waitForAck = () => new Promise(resolve => { ackPromiseRef.current = resolve; });
-
-  const throttleBuffer = async (channel) => {
-    if (channel.bufferedAmount > BUFFER_THRESHOLD) {
-      channel.bufferedAmountLowThreshold = BUFFER_THRESHOLD / 2;
-      return new Promise(resolve => {
-        const handler = () => {
-          channel.removeEventListener('bufferedamountlow', handler);
-          resolve();
-        };
-        channel.addEventListener('bufferedamountlow', handler);
-        setTimeout(resolve, 500);
-      });
-    }
+  const waitForAck = () => {
+    return new Promise((resolve) => {
+      ackPromiseRef.current = resolve;
+    });
   };
 
   const sendSingleFile = async (file) => {
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-    statsRef.current = { startTime: Date.now(), bytesSent: 0, lastUiUpdate: 0 };
 
+    // Send metadata
     conn.send({
       type: 'metadata',
       filename: file.name,
@@ -364,97 +396,95 @@ export default function App() {
       chunks: totalChunks
     });
 
+    // Wait for receiver to setup stream
     await waitForAck();
     if (cancelRef.current) throw new Error('CANCELLED');
 
     setProgress(0);
 
     for (let currentChunk = 0; currentChunk < totalChunks; currentChunk++) {
-      if (cancelRef.current || !conn) throw new Error('CANCELLED');
+      if (cancelRef.current) throw new Error('CANCELLED');
 
       const start = currentChunk * CHUNK_SIZE;
       const end = Math.min(start + CHUNK_SIZE, file.size);
       const slice = file.slice(start, end);
-      let chunkBuffer = await slice.arrayBuffer();
-      let iv;
 
-      if (encryptKey) {
-        iv = window.crypto.getRandomValues(new Uint8Array(12));
-        chunkBuffer = await window.crypto.subtle.encrypt(
-          { name: "AES-GCM", iv: iv },
-          encryptKey,
-          chunkBuffer
-        );
-      }
+      // Read data efficiently
+      const arrayBuffer = await slice.arrayBuffer();
 
+      // Encrypt chunk
+      const { iv, encrypted } = await encryptData(arrayBuffer, e2eeKey);
+
+      // Send encrypted chunk
       conn.send({
         type: 'file_chunk',
         index: currentChunk,
-        data: chunkBuffer,
-        iv: iv ? Array.from(iv) : null
+        data: encrypted,
+        iv: Array.from(iv) // Send IV as array for serialization
       });
 
-      statsRef.current.bytesSent += (end - start);
+      // CRITICAL: Wait for WRITTEN acknowledgement
+      await waitForAck();
+      if (cancelRef.current) throw new Error('CANCELLED');
 
-      await throttleBuffer(conn.dataChannel);
-
-      const now = Date.now();
-      if (now - statsRef.current.lastUiUpdate > UI_UPDATE_INTERVAL) {
-        const elapsed = (now - statsRef.current.startTime) / 1000;
-        const currentSpeed = statsRef.current.bytesSent / elapsed;
-        setSpeed(currentSpeed);
-        setEta((file.size - statsRef.current.bytesSent) / currentSpeed);
-        setProgress(Math.floor((statsRef.current.bytesSent / file.size) * 100));
-        statsRef.current.lastUiUpdate = now;
-        await new Promise(r => setTimeout(r, 0));
-      }
+      setProgress(Math.floor(((currentChunk + 1) / totalChunks) * 100));
     }
 
     if (cancelRef.current) throw new Error('CANCELLED');
     conn.send({ type: 'file_end' });
+    // Wait for receiver to close stream properly
     await waitForAck();
-    addToHistory({ name: file.name, size: file.size }, 'sent');
     return true;
   };
 
   const sendFiles = async () => {
-    if (!conn) return toast.error('Target lost');
-    if (files.length === 0) return toast.error('Selection empty');
+    if (!conn) return toast.error('No connection');
+    if (files.length === 0) return toast.error('No files selected');
 
     setSending(true);
     try {
       for (const file of files) {
         toast(`Sending ${file.name}...`);
         await sendSingleFile(file);
+        toast.success(`${file.name} sent!`);
       }
-      toast.success('Sequence Complete!');
-      setFiles([]);
+      toast.success('All files sent successfully!');
     } catch (err) {
-      toast.error(err.message === 'CANCELLED' ? 'Transfer Aborted' : 'Link Failed');
+      console.error('Send error:', err);
+      if (err.message === 'CANCELLED') {
+        toast.error('Transfer cancelled');
+      } else {
+        toast.error('File transfer interrupted');
+      }
     } finally {
       setSending(false);
       setProgress(0);
-      setSpeed(0);
-      setEta(null);
+      setFiles([]);
       cancelRef.current = false;
     }
   };
 
   const cancelTransfer = () => {
     cancelRef.current = true;
-    if (conn) conn.send({ type: 'cancel' });
+    if (conn) {
+      conn.send({ type: 'cancel' });
+    }
     setSending(false);
     setProgress(0);
     setReceivingFileMeta(null);
-    if (fileWriterRef.current) fileWriterRef.current.abort();
-    fileWriterRef.current = null;
-    toast('Transfer Scrapped');
+    metaRef.current = null;
+    if (fileWriterRef.current) {
+      fileWriterRef.current.abort();
+      fileWriterRef.current = null;
+    }
+    toast('Transfer stopped');
   };
 
   const goBack = () => {
     if (peer) peer.destroy();
     setPeer(null);
     setConn(null);
+    setE2eeKey(null);
     setCode('');
     setFiles([]);
     setProgress(0);
@@ -463,141 +493,185 @@ export default function App() {
     setSending(false);
   };
 
-  const formatSpeed = (bps) => {
-    if (bps === 0) return '0 B/s';
-    const k = 1024, i = Math.floor(Math.log(bps) / Math.log(k));
-    return parseFloat((bps / Math.pow(k, i)).toFixed(2)) + ' ' + ['B/s', 'KB/s', 'MB/s', 'GB/s'][i];
+  const resetSignal = () => {
+    toast('Resetting signal identity...');
+    initPeer();
   };
-
-  const formatEta = (s) => (s && s !== Infinity) ? (s < 60 ? `${Math.ceil(s)}s` : `${Math.floor(s / 60)}m ${Math.ceil(s % 60)}s`) : '--';
 
   return (
     <div className="container">
       <Toaster position="top-center" />
-      <header className="header">
-        <h1 className="title">BoredShare</h1><br />
-        <span className="subtitle">TURBO. PEER-TO-PEER. MAGIC.</span>
-      </header>
+
+      <Header />
 
       {view === 'home' && (
-        <>
-          <div className="card">
-            <div className="text-center mb-4">
-              <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
-                <div className={`blob ${peer?.open ? 'green' : 'pink'}`}></div>
-                {peer?.open ? 'ENGINE SPINNING 100%' : 'IGNITION...'}
-                <RefreshCw size={12} className="icon-btn ml-2" onClick={initPeer} />
-              </div>
-            </div>
-            <div className="grid-2">
-              <button className="btn btn-primary" onClick={handleSendFlow}><UploadCloud size={24} /> Send</button>
-              <button className="btn btn-secondary" onClick={handleReceiveFlow}><DownloadCloud size={24} /> Receive</button>
-            </div>
-          </div>
-
-          <div className="card" style={{ padding: '1rem' }}>
-            <div className="flex-between mb-2">
-              <h3 className="section-title"><History size={18} /> Logs</h3>
-              <button className="text-btn" onClick={() => { setHistory([]); localStorage.removeItem('boredshare_history'); }}>Reset</button>
-            </div>
-            <div className="history-list">
-              {history.length === 0 ? <p className="empty-text">No magic yet.</p> :
-                history.map(item => (
-                  <div key={item.id} className="history-item">
-                    <div className="flex-between">
-                      <div className="flex-center">
-                        {item.type === 'sent' ? <UploadCloud size={14} className="text-pink" /> : <DownloadCloud size={14} className="text-green" />}
-                        <span className="history-name">{item.name}</span>
-                      </div>
-                      <span className="history-meta">{item.date} • {(item.size / 1024 / 1024).toFixed(1)}MB</span>
-                    </div>
-                  </div>
-                ))}
+        <div className="card">
+          <div className="text-center mb-4">
+            <div className="status-badge" style={{ fontSize: '0.7rem', opacity: 0.8 }}>
+              <div className={`blob ${peer?.open ? 'green' : 'pink'}`}></div>
+              {peer?.open ? 'SIGNAL ONLINE' : 'WAKING UP SIGNAL...'}
+              <RefreshCw
+                size={12}
+                style={{ marginLeft: '8px', cursor: 'pointer' }}
+                onClick={resetSignal}
+                title="Reset Identity"
+              />
             </div>
           </div>
-        </>
+          <div className="grid-2">
+            <button className="btn btn-primary" onClick={handleSendFlow}>
+              <UploadCloud size={24} />
+              Send Files
+            </button>
+            <button className="btn btn-secondary" onClick={handleReceiveFlow}>
+              <DownloadCloud size={24} />
+              Receive Files
+            </button>
+          </div>
+        </div>
       )}
 
-      {(view === 'receive' || view === 'send') && (
+      {view === 'receive' && (
         <div className="card">
-          <div className="flex-between mb-4">
-            <button className="btn btn-neutral" onClick={goBack} style={{ width: 'auto' }} disabled={sending}><ArrowLeft size={20} /> Back</button>
+          <button className="btn btn-neutral mb-4" onClick={goBack} style={{ width: 'auto' }}>
+            <ArrowLeft size={20} /> Back
+          </button>
+
+          <div className="text-center">
+            <div className="status-badge mb-4">
+              <div className={`blob ${status === 'connected' ? 'green' : (status === 'waiting' || status === 'connecting') ? 'yellow' : 'pink'}`}></div>
+              {status === 'connecting' ? 'Setting up...' :
+                status === 'waiting' ? 'Waiting for sender...' :
+                  'Connected!'}
+            </div>
+
+            <h2 style={{ fontWeight: 800, fontSize: '1.5rem', marginBottom: '1rem' }}>YOUR RECEIVE CODE</h2>
+            <div className="input-group">
+              <div
+                className="receive-code-display"
+                style={{
+                  fontSize: '4rem',
+                  fontWeight: 900,
+                  letterSpacing: '10px',
+                  textAlign: 'center',
+                  border: '4px solid #111',
+                  borderRadius: '16px',
+                  padding: '1rem',
+                  backgroundColor: '#FFD166',
+                  textShadow: '2px 2px 0 #fff',
+                  position: 'relative',
+                  overflow: 'hidden'
+                }}>
+                <span style={{ position: 'relative', zIndex: 2 }}>{code || '......'}</span>
+                <div style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: '100%',
+                  height: '100%',
+                  backgroundColor: 'rgba(255,255,255,0.1)',
+                  pointerEvents: 'none'
+                }}></div>
+              </div>
+            </div>
+
+            <div style={{ fontSize: '0.8rem', fontWeight: 700, opacity: 0.7, marginTop: '5px' }}>
+              🔒 ENCRYPTED WITH AES-256 GCM
+            </div>
+
+            {receivingFileMeta && (
+              <div className="mt-4" style={{ textAlign: 'left', border: '2px solid #111', padding: '1rem', borderRadius: '8px', backgroundColor: '#fff' }}>
+                <p><strong>Incoming:</strong> {receivingFileMeta.name}</p>
+                <p><strong>Size:</strong> {(receivingFileMeta.size / 1024 / 1024).toFixed(2)} MB</p>
+                <div className="progress-container mb-4">
+                  <div className="progress-bar" style={{ width: `${progress}%` }}></div>
+                  <span className="progress-text">{progress}%</span>
+                </div>
+                <button className="btn btn-neutral" onClick={cancelTransfer} style={{ width: '100%', borderColor: '#ff4b91', color: '#ff4b91' }}>
+                  Stop Transfer
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {view === 'send' && (
+        <div className="card">
+          <button className="btn btn-neutral mb-4" onClick={goBack} style={{ width: 'auto' }} disabled={sending}>
+            <ArrowLeft size={20} /> Back
+          </button>
+
+          <div className="text-center mb-4">
             <div className="status-badge">
-              {encryptKey && <Lock size={14} className="text-green" title="End-to-End Encrypted" />}
-              {connType === 'relay' && <AlertTriangle size={14} className="text-pink" title="Relay connection is throttled by servers" />}
-              {(connType === 'host' || connType === 'srflx') && <ShieldCheck size={14} className="text-green" title="Direct P2P Link - Max Speed" />}
-              <div className={`blob ${status === 'connected' ? 'green' : 'yellow'}`}></div>
-              {status}
+              <div className={`blob ${status === 'connected' ? 'green' : status === 'disconnected' ? 'pink' : 'yellow'}`}></div>
+              {status === 'disconnected' ? 'Needs connection' :
+                status === 'connecting' ? 'Connecting...' :
+                  'Connected & Encrypted (AES-GCM)'}
             </div>
           </div>
 
-          {view === 'receive' && (
-            <div className="text-center">
-              <h2 className="input-label">RECEIVE CODE</h2>
-              <div className="receive-code-display mb-4" onClick={() => setShowQr(!showQr)} style={{ position: 'relative' }}>
-                {code || '......'}
-                <QrCode size={24} style={{ position: 'absolute', right: '15px', top: '50%', transform: 'translateY(-50%)', opacity: 0.3 }} />
+          {status !== 'connected' ? (
+            <form onSubmit={connectToReceiver}>
+              <div className="input-group">
+                <label className="input-label">ENTER RECEIVER CODE</label>
+                <input
+                  type="text"
+                  className="input-field"
+                  placeholder="XXXXXX"
+                  maxLength={6}
+                  value={code}
+                  onChange={(e) => setCode(e.target.value.toUpperCase())}
+                  autoComplete="off"
+                />
               </div>
-              {showQr && code && <div className="qr-container mb-4"><div className="qr-box"><QRCodeSVG value={code} size={200} /><p className="qr-tip">SCAN FOR TURBO</p></div></div>}
-              {receivingFileMeta && (
-                <div className="transfer-card">
-                  <div className="flex-between mb-2"><p className="file-name-large">{receivingFileMeta.name}</p><strong>{formatSpeed(speed)}</strong></div>
-                  <div className="progress-container mb-2"><div className="progress-bar" style={{ width: `${progress}%` }}></div><span className="progress-text">{progress}%</span></div>
-                  <div className="flex-between stats-row"><span>{(receivingFileMeta.size / 1024 / 1024).toFixed(1)}MB</span><span><Clock size={12} /> {formatEta(eta)}</span></div>
-                  <button className="btn btn-neutral btn-danger mt-4" onClick={cancelTransfer}>Abort</button>
+              <button type="submit" className="btn btn-secondary" disabled={status === 'connecting' || code.length !== 6}>
+                {status === 'connecting' ? <Loader className="spin" size={24} /> : <Hash size={24} />}
+                Connect
+              </button>
+            </form>
+          ) : (
+            <div>
+              <div className="file-drop" onClick={() => !sending && document.getElementById('file-upload').click()} style={{ opacity: sending ? 0.6 : 1, cursor: sending ? 'not-allowed' : 'pointer' }}>
+                <FileUp size={48} style={{ margin: '0 auto', marginBottom: '1rem' }} />
+                <h3 style={{ fontWeight: 800, fontSize: '1.2rem' }}>{sending ? 'Sending files...' : 'Click to select multiple files'}</h3>
+                <input
+                  id="file-upload"
+                  type="file"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={handleFileSelect}
+                  disabled={sending}
+                />
+              </div>
+
+              {files.length > 0 && (
+                <div className="file-list mb-4" style={{ maxHeight: '200px', overflowY: 'auto', border: '2px solid #111', borderRadius: '8px', padding: '0.5rem' }}>
+                  {files.map((file, idx) => (
+                    <div className="file-item" key={idx} style={{ marginBottom: '0.5rem' }}>
+                      <span className="file-name" title={file.name}>{file.name}</span>
+                      <span style={{ fontWeight: 800 }}>{(file.size / 1024 / 1024).toFixed(2)} MB</span>
+                    </div>
+                  ))}
                 </div>
               )}
-            </div>
-          )}
 
-          {view === 'send' && (
-            <div>
-              {status !== 'connected' ? (
-                <form onSubmit={connectToReceiver}>
-                  <div className="input-group">
-                    <label className="input-label">RECEIVE CODE</label>
-                    <input type="text" className="input-field" placeholder="XXXXXX" maxLength={6} value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} />
-                  </div>
-                  <button type="submit" className="btn btn-secondary" disabled={status === 'connecting' || code.length !== 6}>
-                    {status === 'connecting' ? <Loader className="spin" size={24} /> : <Zap size={24} />} Establish Link
-                  </button>
-                </form>
-              ) : (
-                <>
-                  <div className={`file-drop ${sending ? 'sending' : ''}`} onClick={() => !sending && document.getElementById('file-upload').click()}>
-                    <FileUp size={48} className="mb-2" /><h3>{sending ? 'PUMPING DATA...' : 'SELECT MAGIC'}</h3>
-                    <input id="file-upload" type="file" multiple style={{ display: 'none' }} onChange={handleFileSelect} disabled={sending} />
-                  </div>
-                  {files.length > 0 && (
-                    <div className="file-list mb-4">
-                      {files.map((f, i) => (
-                        <div className="file-item-mini" key={i}>
-                          <div className="flex-center">
-                            <span className="file-name-mini">{f.name}</span>
-                            <span className="file-size-mini">({(f.size / 1024 / 1024).toFixed(1)}MB)</span>
-                          </div>
-                          {!sending && (
-                            <button className="icon-btn-danger" onClick={() => removeFile(i)}>
-                              <Trash2 size={16} />
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {progress > 0 && (
-                    <div className="transfer-card mb-4">
-                      <div className="flex-between mb-2"><strong>{formatSpeed(speed)}</strong><span><Clock size={12} /> {formatEta(eta)}</span></div>
-                      <div className="progress-container"><div className="progress-bar" style={{ width: `${progress}%` }}></div><span className="progress-text">{progress}%</span></div>
-                    </div>
-                  )}
-                  <div className="grid-gap-2">
-                    <button className="btn btn-primary" onClick={sendFiles} disabled={files.length === 0 || sending}>
-                      {sending ? <Loader className="spin" size={24} /> : <Zap size={24} />} {sending ? 'Sending...' : 'PUMP'}
-                    </button>
-                    {sending && <button className="btn btn-neutral btn-danger" onClick={cancelTransfer}>Scrap</button>}
-                  </div>
-                </>
+              {progress > 0 && (
+                <div className="progress-container mb-4">
+                  <div className="progress-bar" style={{ width: `${progress}%` }}></div>
+                  <span className="progress-text">{progress}%</span>
+                </div>
+              )}
+
+              <button className="btn btn-primary mb-2" onClick={sendFiles} disabled={files.length === 0 || sending}>
+                {sending ? <Loader className="spin" size={24} /> : <UploadCloud size={24} />}
+                {sending ? 'Sending...' : `Send ${files.length} File${files.length > 1 ? 's' : ''}`}
+              </button>
+
+              {sending && (
+                <button className="btn btn-neutral" onClick={cancelTransfer} style={{ width: '100%', borderColor: '#ff4b91', color: '#ff4b91' }}>
+                  Stop Transfer
+                </button>
               )}
             </div>
           )}
