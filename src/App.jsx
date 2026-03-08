@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Peer } from 'peerjs';
 import { Toaster, toast } from 'react-hot-toast';
-import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw } from 'lucide-react';
+import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw, X } from 'lucide-react';
 import streamSaver from 'streamsaver';
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB
@@ -405,6 +405,10 @@ export default function App() {
     initPeer();
   };
 
+  const removeFile = (index) => {
+    setFiles(prev => prev.filter((_, i) => i !== index));
+  };
+
   return (
     <div className="container">
       <Toaster position="top-center" />
@@ -543,9 +547,18 @@ export default function App() {
               {files.length > 0 && (
                 <div className="file-list mb-4" style={{ maxHeight: '200px', overflowY: 'auto', border: '2px solid #111', borderRadius: '8px', padding: '0.5rem' }}>
                   {files.map((file, idx) => (
-                    <div className="file-item" key={idx} style={{ marginBottom: '0.5rem' }}>
-                      <span className="file-name" title={file.name}>{file.name}</span>
-                      <span style={{ fontWeight: 800 }}>{(file.size / 1024 / 1024).toFixed(2)} MB</span>
+                    <div className="file-item" key={idx} style={{ marginBottom: '0.5rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.5rem', borderBottom: '1px solid #eee' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                        <span className="file-name" title={file.name} style={{ textOverflow: 'ellipsis', whiteSpace: 'nowrap', overflow: 'hidden' }}>{file.name}</span>
+                        <span style={{ fontWeight: 800, fontSize: '0.8rem' }}>{(file.size / 1024 / 1024).toFixed(2)} MB</span>
+                      </div>
+                      <button
+                        onClick={() => removeFile(idx)}
+                        disabled={sending}
+                        style={{ background: 'none', border: 'none', cursor: sending ? 'not-allowed' : 'pointer', color: '#ff4b91', padding: '0.2rem' }}
+                      >
+                        <X size={18} />
+                      </button>
                     </div>
                   ))}
                 </div>
