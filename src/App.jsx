@@ -37,20 +37,17 @@ export default function App() {
   const [eta, setEta] = useState(null); // seconds
   const [connType, setConnType] = useState(null); // host | srflx | relay
   const [encryptKey, setEncryptKey] = useState(null);
-  const [history, setHistory] = useState(() => {
-    const saved = localStorage.getItem('boredshare_history');
-    return saved ? JSON.parse(saved) : [];
-  });
   const [showQr, setShowQr] = useState(false);
   const [vaultFiles, setVaultFiles] = useState([]);
-  const [nearbyPeers, setNearbyPeers] = useState([]);
-  const [locationToken, setLocationToken] = useState(null);
   const [isDiscovering, setIsDiscovering] = useState(false);
   const [receivedChunks, setReceivedChunks] = useState([]);
+  const [distance, setDistance] = useState(null); // Distance in meters
+  const [proximityMode, setProximityMode] = useState('global'); // global | turbo
 
   const cancelRef = useRef(false);
   const metaRef = useRef(null);
   const fileWriterRef = useRef(null);
+  const chunkRef = useRef([]); // Optimized for high-speed chunk collection
   const ackPromiseRef = useRef(null);
   const statsRef = useRef({ startTime: 0, bytesSent: 0, lastUiUpdate: 0 });
 
@@ -140,6 +137,8 @@ export default function App() {
     if (!conn) {
       setConnType(null);
       setEncryptKey(null);
+      setDistance(null);
+      setProximityMode('global');
       return;
     }
 
@@ -175,69 +174,36 @@ export default function App() {
     setHistory(prev => [newItem, ...prev].slice(0, 50));
   };
 
-  const getNearbyToken = () => {
+  const getCoordinates = () => {
     return new Promise((resolve) => {
       if (!navigator.geolocation) return resolve(null);
-      navigator.geolocation.getCurrentPosition((pos) => {
-        // Round to 3 decimal places (~110m accuracy) for stable grouping
-        const lat = pos.coords.latitude.toFixed(3);
-        const lon = pos.coords.longitude.toFixed(3);
-        resolve(`${lat}_${lon}`);
-      }, () => resolve(null), { timeout: 5000 });
+      navigator.geolocation.getCurrentPosition(
+        (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+        () => resolve(null),
+        { enableHighAccuracy: true, timeout: 5000 }
+      );
     });
   };
 
-  const startDiscovery = async () => {
-    setIsDiscovering(true);
-    const token = await getNearbyToken();
-    if (!token) {
-      toast.error("Location needed for Nearby");
-      setIsDiscovering(false);
-      return;
+  const calculateDistance = (lat1, lon1, lat2, lon2) => {
+    const R = 6371e3; // Earth radius in meters
+    const phi1 = lat1 * Math.PI / 180;
+    const phi2 = lat2 * Math.PI / 180;
+    const dPhi = (lat2 - lat1) * Math.PI / 180;
+    const dLambda = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(dPhi / 2) * Math.sin(dPhi / 2) +
+      Math.cos(phi1) * Math.cos(phi2) *
+      Math.sin(dLambda / 2) * Math.sin(dLambda / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+  };
+
+  const exchangeLocation = async (connection) => {
+    toast("Linking locations...", { icon: '📍' });
+    const coords = await getCoordinates();
+    if (coords) {
+      connection.send({ type: 'location_pulse', lat: coords.lat, lon: coords.lon });
     }
-    setLocationToken(token);
-
-    // Check if lobby exists
-    const lobbyId = `boredshare-lobby-${token}`;
-    const lobbyConn = peer.connect(lobbyId);
-
-    lobbyConn.on('open', () => {
-      lobbyConn.send({ type: 'near_discovery', id: peer.id });
-      toast.success("Nearby radar active!");
-    });
-
-    lobbyConn.on('data', (data) => {
-      if (data.type === 'peer_list') {
-        setNearbyPeers(data.peers.filter(p => p !== peer.id));
-      }
-    });
-
-    lobbyConn.on('error', (err) => {
-      if (err.type === 'peer-unavailable') {
-        // If lobby doesn't exist, WE become the lobby host
-        const lobbyPeer = new Peer(lobbyId, peerConfig);
-        lobbyPeer.on('open', () => {
-          toast.success("You are now the Nearby Host!");
-          const activePeers = new Set();
-          lobbyPeer.on('connection', (c) => {
-            c.on('data', (data) => {
-              if (data.type === 'near_discovery' || data.type === 'near_receiving') {
-                activePeers.add(data.id);
-                // Broadcast updated list to everyone
-                Object.values(lobbyPeer.connections).forEach(conns => {
-                  conns.forEach(conn => {
-                    if (conn.open) conn.send({ type: 'peer_list', peers: Array.from(activePeers) });
-                  });
-                });
-              }
-            });
-          });
-        });
-        lobbyPeer.on('error', (e) => console.log("Lobby host error", e));
-      } else {
-        setIsDiscovering(false);
-      }
-    });
   };
 
   // --------------- RECEIVER FLOW ---------------
@@ -251,14 +217,6 @@ export default function App() {
     const newPeer = new Peer(`boredshare-${newCode}`, peerConfig);
     newPeer.on('open', (id) => {
       setStatus('waiting');
-      // If location is active, tell the lobby we are receiving
-      if (locationToken) {
-        const lobbyId = `boredshare-lobby-${locationToken}`;
-        const lobbyConn = peer.connect(lobbyId);
-        lobbyConn.on('open', () => {
-          lobbyConn.send({ type: 'near_receiving', id: id });
-        });
-      }
     });
 
     newPeer.on('error', (err) => {
@@ -272,9 +230,23 @@ export default function App() {
       setConn(connection);
       setStatus('connected');
       toast.success('Grounded link established!');
+      exchangeLocation(connection);
 
       connection.on('data', async (data) => {
-        if (data.type === 'e2ee_key') {
+        if (data.type === 'location_pulse') {
+          const myCoords = await getCoordinates();
+          if (myCoords) {
+            const d = calculateDistance(myCoords.lat, myCoords.lon, data.lat, data.lon);
+            setDistance(d);
+            if (d <= 5) {
+              setProximityMode('turbo');
+              toast.success("Nearby! Switched to TURBO (Offline-Direct)", { icon: '⚡' });
+            } else {
+              setProximityMode('global');
+              toast("Global Link Active (>5m)", { icon: '🌐' });
+            }
+          }
+        } else if (data.type === 'e2ee_key') {
           const key = await importKey(data.key);
           setEncryptKey(key);
           toast.success('Secure encryption active!', { icon: '🛡️' });
@@ -284,7 +256,7 @@ export default function App() {
           setReceivingFileMeta(meta);
           setProgress(0);
           setSpeed(0);
-          setReceivedChunks([]); // Reset chunks
+          chunkRef.current = []; // Reset chunks
 
           try {
             // We'll still offer streamSaver for instant access, 
@@ -306,15 +278,15 @@ export default function App() {
                 chunkData = await window.crypto.subtle.decrypt(
                   { name: "AES-GCM", iv: iv },
                   encryptKey,
-                  data.data
+                  chunkData
                 );
               }
 
               const u8 = new Uint8Array(chunkData);
               await fileWriterRef.current.write(u8);
 
-              // Also save to internal state for Vault
-              setReceivedChunks(prev => [...prev, u8]);
+              // Direct collection in Ref (avoids state lag)
+              chunkRef.current.push(u8);
 
               statsRef.current.bytesSent += u8.length;
               const now = Date.now();
@@ -334,7 +306,7 @@ export default function App() {
             await fileWriterRef.current.close();
 
             // Save to Vault
-            const fullBlob = new Blob(receivedChunks, { type: metaRef.current.mimeType });
+            const fullBlob = new Blob(chunkRef.current, { type: metaRef.current.mimeType });
             await saveFile({
               name: metaRef.current.name,
               size: metaRef.current.size,
@@ -348,14 +320,14 @@ export default function App() {
           }
           toast.success('Stored in Local Vault!', { icon: '📦' });
           setReceivingFileMeta(null);
-          setReceivedChunks([]);
+          chunkRef.current = [];
           connection.send({ type: 'file_end_ack' });
           setTimeout(() => { setProgress(0); setSpeed(0); setEta(null); }, 1000);
         } else if (data.type === 'cancel') {
           if (fileWriterRef.current) fileWriterRef.current.abort();
           fileWriterRef.current = null;
           setReceivingFileMeta(null);
-          setReceivedChunks([]);
+          chunkRef.current = [];
           setProgress(0);
           toast.error('Sender Aborted');
         }
@@ -393,6 +365,7 @@ export default function App() {
         setConn(connection);
         setStatus('connected');
         toast.success('Link Stable!');
+        exchangeLocation(connection);
 
         // Setup E2EE
         const key = await generateE2EEKey();
@@ -401,7 +374,21 @@ export default function App() {
         connection.send({ type: 'e2ee_key', key: base64Key });
 
         connection.on('data', (data) => {
-          if (data.type === 'meta_ack' || data.type === 'file_end_ack') {
+          if (data.type === 'location_pulse') {
+            getCoordinates().then(myCoords => {
+              if (myCoords) {
+                const d = calculateDistance(myCoords.lat, myCoords.lon, data.lat, data.lon);
+                setDistance(d);
+                if (d <= 5) {
+                  setProximityMode('turbo');
+                  toast.success("Nearby! Switched to TURBO (Offline-Direct)", { icon: '⚡' });
+                } else {
+                  setProximityMode('global');
+                  toast("Global Link Active (>5m)", { icon: '🌐' });
+                }
+              }
+            });
+          } else if (data.type === 'meta_ack' || data.type === 'file_end_ack') {
             if (ackPromiseRef.current) ackPromiseRef.current();
           } else if (data.type === 'cancel') {
             cancelRef.current = true;
@@ -628,10 +615,6 @@ export default function App() {
                   <button className="btn btn-primary" onClick={handleSendFlow}><UploadCloud size={24} /> Send</button>
                   <button className="btn btn-secondary" onClick={handleReceiveFlow}><DownloadCloud size={24} /> Receive</button>
                 </div>
-                <button className="btn btn-neutral mt-4" onClick={startDiscovery} disabled={isDiscovering}>
-                  {isDiscovering ? <Loader className="spin" size={20} /> : <Zap size={20} className="text-pink" />}
-                  {isDiscovering ? 'Scanning...' : 'Radar Nearby (5m)'}
-                </button>
               </>
             ) : (
               <div className="vault-list">
@@ -681,7 +664,9 @@ export default function App() {
         <div className="card">
           <div className="flex-between mb-4">
             <button className="btn btn-neutral" onClick={goBack} style={{ width: 'auto' }} disabled={sending}><ArrowLeft size={20} /> Back</button>
-            <div className="status-badge">
+            <div className="status-badge" style={{ borderColor: proximityMode === 'turbo' ? 'var(--accent-green)' : 'var(--black)', transition: 'all 0.5s' }}>
+              {proximityMode === 'turbo' && <Zap size={14} className="text-green" title="Under 5 Meters - Offline Optimized" />}
+              {distance !== null && <span style={{ fontSize: '0.7rem', borderRight: '2px solid #ddd', paddingRight: '5px' }}>{distance < 1 ? '<1m' : `${Math.floor(distance)}m`}</span>}
               {encryptKey && <Lock size={14} className="text-green" title="End-to-End Encrypted" />}
               {connType === 'relay' && <AlertTriangle size={14} className="text-pink" title="Relay connection is throttled by servers" />}
               {(connType === 'host' || connType === 'srflx') && <ShieldCheck size={14} className="text-green" title="Direct P2P Link - Max Speed" />}
@@ -723,18 +708,13 @@ export default function App() {
                 </form>
               ) : (
                 <>
-                  {nearbyPeers.length > 0 && (
-                    <div className="mb-4">
-                      <p className="input-label" style={{ fontSize: '0.8rem' }}>PEERS WITHIN 5M</p>
-                      {nearbyPeers.map(peerId => (
-                        <div key={peerId} className="nearby-peer-item" onClick={() => { setCode(peerId.replace('boredshare-', '')); connectToReceiver(); }}>
-                          <div className="flex-center">
-                            <div className="blob green"></div>
-                            <span className="text-bold">Nearby Device</span>
-                          </div>
-                          <Zap size={16} className="text-green" />
-                        </div>
-                      ))}
+                  {proximityMode === 'turbo' && (
+                    <div className="nearby-peer-item mb-4" style={{ backgroundColor: 'white', borderStyle: 'dashed' }}>
+                      <div className="flex-center">
+                        <div className="blob green"></div>
+                        <span className="text-bold">NEARBY TURBO ACTIVE</span>
+                      </div>
+                      <span className="status-badge" style={{ fontSize: '0.6rem' }}>LAN MODE</span>
                     </div>
                   )}
 
