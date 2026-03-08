@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Peer } from 'peerjs';
 import { Toaster, toast } from 'react-hot-toast';
-import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw, X, Clock, Trash2 } from 'lucide-react';
+import { UploadCloud, DownloadCloud, FileUp, Hash, CheckCircle, ArrowLeft, Loader, RefreshCw, X, Clock, Trash2, Shield, FolderLock, Plus, Zap } from 'lucide-react';
 import streamSaver from 'streamsaver';
 
-const CHUNK_SIZE = 64 * 1024; // 64 KB
+const CHUNK_SIZE = 128 * 1024; // 128 KB for faster transfers
+const VAULT_KEY = 'boredshare_vault';
 
 function generateCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // No I, O, 1, 0
@@ -29,6 +30,9 @@ export default function App() {
     const saved = localStorage.getItem('boredshare_history');
     return saved ? JSON.parse(saved) : [];
   });
+  const [vaultFiles, setVaultFiles] = useState([]); // Array of File objects for local vault
+  const [remoteVault, setRemoteVault] = useState([]); // Metadata of remote vault files
+  const [syncing, setSyncing] = useState(false);
   const cancelRef = useRef(false);
 
   // Refs for reliable closure access in data channel events
@@ -116,6 +120,35 @@ export default function App() {
     };
   }, [peer]);
 
+  // --------------- VAULT LOGIC ---------------
+  const addToVault = (e) => {
+    const selectedFiles = Array.from(e.target.files);
+    if (selectedFiles.length > 0) {
+      setVaultFiles(prev => [...prev, ...selectedFiles]);
+      toast.success(`${selectedFiles.length} file(s) added to your vault!`);
+    }
+  };
+
+  const removeFromVault = (idx) => {
+    setVaultFiles(prev => prev.filter((_, i) => i !== idx));
+  };
+
+  const shareVaultMetadata = () => {
+    if (!conn) return;
+    const metadata = vaultFiles.map(f => ({
+      name: f.name,
+      size: f.size,
+      type: f.type
+    }));
+    conn.send({ type: 'vault_sync', files: metadata });
+  };
+
+  const downloadFromRemoteVault = async (fileMeta) => {
+    if (!conn) return toast.error('No peer connected');
+    toast(`Requesting ${fileMeta.name}...`);
+    conn.send({ type: 'vault_request', filename: fileMeta.name });
+  };
+
   // --------------- RECEIVER FLOW ---------------
   const handleReceiveFlow = () => {
     const newCode = generateCode();
@@ -148,7 +181,17 @@ export default function App() {
       toast.success('Sender connected!');
 
       connection.on('data', async (data) => {
-        if (data.type === 'metadata') {
+        if (data.type === 'vault_sync') {
+          setRemoteVault(data.files);
+          toast.success('Remote vault discovered!');
+        } else if (data.type === 'vault_request') {
+          const fileToShare = vaultFiles.find(f => f.name === data.filename);
+          if (fileToShare) {
+            sendSingleFile(fileToShare);
+          } else {
+            toast.error('Requested file not found in vault');
+          }
+        } else if (data.type === 'metadata') {
           const meta = {
             name: data.filename,
             type: data.filetype,
@@ -216,6 +259,7 @@ export default function App() {
       connection.on('close', () => {
         setStatus('waiting');
         setConn(null);
+        setRemoteVault([]);
         // Clear transfer states on connection drop
         setReceivingFileMeta(null);
         metaRef.current = null;
@@ -258,8 +302,18 @@ export default function App() {
         toast.success('Connected to receiver!');
 
         // Setup ACK listener
-        connection.on('data', (data) => {
-          if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
+        connection.on('data', async (data) => {
+          if (data.type === 'vault_sync') {
+            setRemoteVault(data.files);
+            toast.success('Remote vault discovered!');
+          } else if (data.type === 'vault_request') {
+            const fileToShare = vaultFiles.find(f => f.name === data.filename);
+            if (fileToShare) {
+              sendSingleFile(fileToShare);
+            } else {
+              toast.error('Requested file not found in vault');
+            }
+          } else if (data.type === 'chunk_ack' || data.type === 'meta_ack' || data.type === 'file_end_ack') {
             if (ackPromiseRef.current) {
               ackPromiseRef.current();
             }
@@ -287,6 +341,7 @@ export default function App() {
       connection.on('close', () => {
         setConn(null);
         setStatus('disconnected');
+        setRemoteVault([]);
         // Clear transfer states on connection drop
         cancelRef.current = true;
         if (ackPromiseRef.current) ackPromiseRef.current(); // Wake up sender loop
@@ -346,13 +401,7 @@ export default function App() {
       const start = currentChunk * CHUNK_SIZE;
       const end = Math.min(start + CHUNK_SIZE, file.size);
       const slice = file.slice(start, end);
-
-      // Read data
-      const arrayBuffer = await new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve(e.target.result);
-        reader.readAsArrayBuffer(slice);
-      });
+      const arrayBuffer = await slice.arrayBuffer();
 
       // Send chunk
       conn.send({
@@ -426,6 +475,7 @@ export default function App() {
     setCode('');
     setFiles([]);
     setProgress(0);
+    setRemoteVault([]);
     setView('home');
     setStatus('disconnected');
     setSending(false);
@@ -469,10 +519,59 @@ export default function App() {
               Receive Files
             </button>
           </div>
-          <button className="btn btn-neutral mt-4" onClick={() => setView('history')} style={{ width: '100%', borderColor: '#111' }}>
-            <Clock size={24} />
-            Shared Logs
-          </button>
+          <div className="grid-2 mt-4">
+            <button className="btn btn-neutral" onClick={() => setView('vault')} style={{ width: '100%', backgroundColor: '#E5F9F9' }}>
+              <FolderLock size={24} />
+              My Vault
+            </button>
+            <button className="btn btn-neutral" onClick={() => setView('history')} style={{ width: '100%', borderColor: '#111' }}>
+              <Clock size={24} />
+              Logs
+            </button>
+          </div>
+        </div>
+      )}
+
+      {view === 'vault' && (
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
+            <button className="btn btn-neutral" onClick={() => setView('home')} style={{ width: 'auto', marginBottom: 0 }}>
+              <ArrowLeft size={20} /> Back
+            </button>
+            <label className="btn btn-primary" style={{ width: 'auto', marginBottom: 0, cursor: 'pointer' }}>
+              <Plus size={20} /> Add Files
+              <input type="file" multiple hidden onChange={addToVault} />
+            </label>
+          </div>
+
+          <div className="text-center mb-6">
+            <h2 style={{ fontWeight: 800, fontSize: '1.8rem', textTransform: 'uppercase' }}>Secure Vault</h2>
+            <p style={{ opacity: 0.7 }}>Files here are ready for superfast sharing.</p>
+          </div>
+
+          <div className="vault-list" style={{ maxHeight: '400px', overflowY: 'auto' }}>
+            {vaultFiles.length === 0 ? (
+              <div className="text-center py-8" style={{ border: '4px dashed #111', borderRadius: '16px', backgroundColor: '#eee' }}>
+                <Shield size={48} style={{ margin: '0 auto 1rem', opacity: 0.3 }} />
+                <p style={{ fontWeight: 600 }}>Your vault is empty</p>
+              </div>
+            ) : (
+              vaultFiles.map((file, idx) => (
+                <div key={idx} className="file-item" style={{ marginBottom: '0.75rem', backgroundColor: '#fff' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', flex: 1 }}>
+                    <FolderLock size={20} style={{ marginRight: '0.75rem' }} />
+                    <div style={{ overflow: 'hidden' }}>
+                      <p style={{ fontWeight: 800, margin: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{file.name}</p>
+                      <p style={{ margin: 0, fontSize: '0.7rem', opacity: 0.6 }}>{(file.size / 1024 / 1024).toFixed(2)} MB</p>
+                    </div>
+                  </div>
+                  <button onClick={() => removeFromVault(idx)} style={{ background: 'none', border: 'none', color: '#ff4b91', cursor: 'pointer' }}>
+                    <Trash2 size={18} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       )}
 
@@ -578,6 +677,30 @@ export default function App() {
                 </button>
               </div>
             )}
+
+            {status === 'connected' && (
+              <div className="mt-8">
+                <div style={{ display: 'flex', gap: '1rem', marginBottom: '1rem' }}>
+                  <button className="btn btn-primary" onClick={shareVaultMetadata} style={{ flex: 1, backgroundColor: '#06D6A0' }}>
+                    <Zap size={20} /> Sync Vault
+                  </button>
+                </div>
+
+                {remoteVault.length > 0 && (
+                  <div className="card" style={{ textAlign: 'left', border: '3px solid #111', boxShadow: '4px 4px 0 #111' }}>
+                    <h3 style={{ fontWeight: 800, marginBottom: '1rem' }}>SENDER'S VAULT</h3>
+                    {remoteVault.map((file, idx) => (
+                      <div key={idx} className="file-item" style={{ marginBottom: '0.5rem' }}>
+                        <span className="file-name">{file.name}</span>
+                        <button className="btn btn-neutral" onClick={() => downloadFromRemoteVault(file)} style={{ width: 'auto', padding: '0.4rem 0.8rem', fontSize: '0.8rem' }}>
+                          <DownloadCloud size={14} /> Get
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -676,6 +799,30 @@ export default function App() {
                 <button className="btn btn-neutral" onClick={cancelTransfer} style={{ width: '100%', borderColor: '#ff4b91', color: '#ff4b91' }}>
                   Stop Transfer
                 </button>
+              )}
+
+              {status === 'connected' && (
+                <div className="mt-8" style={{ textAlign: 'left' }}>
+                  <div style={{ display: 'flex', gap: '1rem', marginBottom: '1rem' }}>
+                    <button className="btn btn-secondary" onClick={shareVaultMetadata} style={{ flex: 1 }}>
+                      <Zap size={20} /> Share My Vault
+                    </button>
+                  </div>
+
+                  {remoteVault.length > 0 && (
+                    <div className="card" style={{ padding: '1rem', border: '3px solid #111', boxShadow: '4px 4px 0 #111', backgroundColor: '#4ECDC4' }}>
+                      <h3 style={{ fontWeight: 800, marginBottom: '1rem', color: '#fff', textShadow: '2px 2px 0 #111' }}>RECEIVER'S VAULT</h3>
+                      {remoteVault.map((file, idx) => (
+                        <div key={idx} className="file-item" style={{ marginBottom: '0.5rem', backgroundColor: '#fff' }}>
+                          <span className="file-name" style={{ color: '#111' }}>{file.name}</span>
+                          <button className="btn btn-neutral" onClick={() => downloadFromRemoteVault(file)} style={{ width: 'auto', padding: '0.4rem 0.8rem', fontSize: '0.8rem', boxShadow: '2px 2px 0 #111' }}>
+                            <DownloadCloud size={14} /> Pull
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
